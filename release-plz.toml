@@ -1,0 +1,13 @@
+# cargo-semver-checks builds each crate's rustdoc with default features. The
+# -esp crate (and the umbrella that re-exports it) refuse to compile without
+# exactly one track feature -- `esp-hal` or `esp-idf` -- by design, so the
+# check cannot run on them and release-plz stopped before opening any release
+# PR. Skip it for those two; rusty_esp_video-core keeps its semver check.
+
+[[package]]
+name = "rusty_esp_video-esp"
+semver_check = false
+
+[[package]]
+name = "rusty_esp_video"
+semver_check = false

@@ -68,7 +68,7 @@ dependencies = [
  "embedded-hal",
  "rusty_esp_core",
  "rusty_esp_dsp",
- "rusty_jpeg",
+ "rusty_jpeg 0.4.8",
 ]
 
 [[package]]
@@ -87,7 +87,7 @@ dependencies = [
  "rusty_esp_dsp-esp",
  "rusty_esp_image-core",
  "rusty_h264",
- "rusty_jpeg",
+ "rusty_jpeg 0.5.2",
 ]
 
 [[package]]
@@ -97,7 +97,7 @@ dependencies = [
  "rusty_esp_core",
  "rusty_esp_image-core",
  "rusty_esp_video-core",
- "rusty_jpeg",
+ "rusty_jpeg 0.5.2",
 ]
 
 [[package]]
@@ -144,9 +144,15 @@ dependencies = [
 
 [[package]]
 name = "rusty_jpeg"
-version = "0.4.1"
+version = "0.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "04b834f51d522e52dc7ad26fd6e157865f565eaf7f224a7a1a6d75ca617dd793"
+checksum = "86c9670ba36e698633e33cab4d7d8ef5902a98adfb979efb6f5536fcfc14f598"
+
+[[package]]
+name = "rusty_jpeg"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e892a21baa9df0b933988425a2dab75824ae9add63906fca2eb739318956e3f5"
 
 [[package]]
 name = "safe_arch"

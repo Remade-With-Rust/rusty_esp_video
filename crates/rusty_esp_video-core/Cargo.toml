@@ -51,7 +51,7 @@ rusty_esp_dsp-esp = { workspace = true, optional = true }
 # `rusty_h264?/std`, and a dev-dependency feature would leak into the
 # bare-metal check of the library.
 rusty_h264 = { version = "0.17.4", default-features = false }
-rusty_jpeg = { version = "0.4", default-features = false, features = ["std"] }
+rusty_jpeg = { version = "0.5.2", default-features = false, features = ["std"] }
 
 [lints]
 workspace = true

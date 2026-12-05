@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8](https://github.com/Remade-With-Rust/rusty_esp_video/compare/rusty_esp_video-v0.1.7...rusty_esp_video-v0.1.8) - 2026-12-05
+
+### Other
+
+- 830 active installs
+- 817 active installs
+
 ## [0.1.7](https://github.com/Remade-With-Rust/rusty_esp_video/compare/rusty_esp_video-v0.1.6...rusty_esp_video-v0.1.7) - 2026-11-29
 
 ### Other

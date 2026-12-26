@@ -16,7 +16,7 @@
 use rusty_esp_core::error::Result;
 
 use crate::fmt_u64_bytes;
-use crate::mjpeg_http::{Gate, TOKEN_PARAM};
+use crate::mjpeg_http::{Gate, TOKEN_PARAM, split_target};
 use crate::sink::PacketSink;
 
 /// The path that streams.
@@ -242,18 +242,19 @@ pub fn parse_request(head: &[u8], gate: Option<&Gate<'_>>) -> Option<Request> {
     if method != "GET" && method != "PUT" && method != "POST" {
         return Some(Request::Other);
     }
+    // cut once, for the gate and for the path
+    let (path, query) = split_target(target);
     let admitted = match gate {
         None => true,
         // the cookie only when the query string has no token
-        Some(gate) => gate.admits_with(target, || header(text, "cookie").map(str::trim)),
+        Some(gate) => gate.admits_query(query, || header(text, "cookie").map(str::trim)),
     };
-    let mut split = target.splitn(2, '?');
-    let path = match split.next().unwrap_or(target) {
+    let path = match path {
         "/stream" => Path::Stream,
         "/" | "/index.html" => Path::Index,
         "/update" => Path::Update,
         "/setup" => Path::Setup,
-        "/v1/status" => Path::Status(status_query(split.next())),
+        "/v1/status" => Path::Status(status_query(query)),
         _ => Path::Other,
     };
     if method == "PUT" {

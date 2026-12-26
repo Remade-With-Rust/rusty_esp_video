@@ -162,7 +162,17 @@ impl<'a> Gate<'a> {
     /// with `?t=` never scans its headers for a cookie (round 2).
     #[must_use]
     pub fn admits_with<'c>(&self, target: &str, cookie: impl FnOnce() -> Option<&'c str>) -> bool {
-        let presented = query_param(target, TOKEN_PARAM)
+        self.admits_query(split_target(target).1, cookie)
+    }
+
+    /// [`Gate::admits_with`] for a caller that has cut the target already.
+    pub(crate) fn admits_query<'c>(
+        &self,
+        query: Option<&str>,
+        cookie: impl FnOnce() -> Option<&'c str>,
+    ) -> bool {
+        let presented = query
+            .and_then(|q| query_value(q, TOKEN_PARAM))
             .or_else(|| cookie().and_then(|c| cookie_value(c, TOKEN_PARAM)));
         presented.is_some_and(|p| eq_constant_time(p.as_bytes(), self.token.as_bytes()))
     }
@@ -172,20 +182,34 @@ impl<'a> Gate<'a> {
 /// present. No percent-decoding: a base58 token needs none.
 #[must_use]
 pub fn query_param<'t>(target: &'t str, name: &str) -> Option<&'t str> {
+    query_value(split_target(target).1?, name)
+}
+
+/// A request target cut at its first `?`: the path, and the query behind the
+/// mark if there is one.
+pub(crate) fn split_target(target: &str) -> (&str, Option<&str>) {
+    match target.as_bytes().iter().position(|&c| c == b'?') {
+        Some(at) => (&target[..at], Some(&target[at + 1..])),
+        None => (target, None),
+    }
+}
+
+/// The value of `name` in a query string.
+fn query_value<'t>(query: &'t str, name: &str) -> Option<&'t str> {
     // Byte positions of the ASCII separators, not the `str` pattern
     // iterators: the same slices (an ASCII byte is always a char boundary)
     // without a searcher per piece (round 3; `query_param_split` is the
     // oracle the tests hold it to).
-    let b = target.as_bytes();
-    let mut at = b.iter().position(|&c| c == b'?')? + 1;
+    let b = query.as_bytes();
+    let mut at = 0;
     loop {
         let end = b[at..]
             .iter()
             .position(|&c| c == b'&')
             .map_or(b.len(), |i| at + i);
         if let Some(eq) = b[at..end].iter().position(|&c| c == b'=') {
-            if &target[at..at + eq] == name {
-                return Some(&target[at + eq + 1..end]);
+            if &query[at..at + eq] == name {
+                return Some(&query[at + eq + 1..end]);
             }
         }
         if end == b.len() {
@@ -252,6 +276,11 @@ mod tests {
                                 super::query_param(&target, name),
                                 query_param_split(&target, name),
                                 "{target:?} {name:?}"
+                            );
+                            let mut cut = target.splitn(2, '?');
+                            assert_eq!(
+                                super::split_target(&target),
+                                (cut.next().unwrap(), cut.next())
                             );
                             n += 1;
                         }

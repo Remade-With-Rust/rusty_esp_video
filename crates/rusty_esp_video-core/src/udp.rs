@@ -155,12 +155,66 @@ pub enum Reassembly {
     },
 }
 
+/// The byte ranges of a packet that have arrived: apart, and in order.
+///
+/// In-order fragments keep it at one range. A fragment that comes twice, or
+/// that would leave more than [`Arrived::MAX`] ranges with holes between
+/// them, is not taken.
+#[derive(Debug)]
+struct Arrived {
+    ranges: [(u32, u32); Arrived::MAX],
+    n: usize,
+}
+
+impl Arrived {
+    const MAX: usize = 16;
+
+    /// Take `start..end`; false when it is not taken.
+    fn add(&mut self, start: u32, end: u32) -> bool {
+        let held = &self.ranges[..self.n];
+        // the first range that ends at or after `start`
+        let i = held.iter().position(|r| r.1 >= start).unwrap_or(self.n);
+        let joins_left = i < self.n && held[i].1 == start;
+        let after = i + usize::from(joins_left);
+        if after < self.n && held[after].0 < end {
+            return false; // some of it is here already
+        }
+        let joins_right = after < self.n && held[after].0 == end;
+        match (joins_left, joins_right) {
+            (true, true) => {
+                self.ranges[i].1 = held[after].1;
+                self.ranges.copy_within(after + 1..self.n, after);
+                self.n -= 1;
+            }
+            (true, false) => self.ranges[i].1 = end,
+            (false, true) => self.ranges[after].0 = start,
+            (false, false) => {
+                if self.n == Self::MAX {
+                    return false;
+                }
+                self.ranges.copy_within(i..self.n, i + 1);
+                self.ranges[i] = (start, end);
+                self.n += 1;
+            }
+        }
+        true
+    }
+
+    /// Whether the whole of a `total`-byte packet is here.
+    fn is_whole(&self, total: u32) -> bool {
+        total == 0 || (self.n == 1 && self.ranges[0] == (0, total))
+    }
+}
+
 /// Rebuilds one packet at a time into a caller buffer.
 #[derive(Debug)]
 pub struct Reassembler<'m> {
     buf: &'m mut [u8],
     current: Option<Header>,
-    received: usize,
+    arrived: Arrived,
+    /// The last packet completed: a datagram of it that comes again is late,
+    /// and starts nothing.
+    done: Option<(u32, Micros, u32)>,
     /// Packets completed.
     pub complete: u64,
     /// Packets abandoned because a newer one started.
@@ -173,7 +227,11 @@ impl<'m> Reassembler<'m> {
         Reassembler {
             buf,
             current: None,
-            received: 0,
+            arrived: Arrived {
+                ranges: [(0, 0); Arrived::MAX],
+                n: 0,
+            },
+            done: None,
             complete: 0,
             lost: 0,
         }
@@ -191,6 +249,9 @@ impl<'m> Reassembler<'m> {
         if end > total {
             return Err(Error::InvalidFormat);
         }
+        if self.done == Some((h.seq, h.timestamp, h.total)) {
+            return Ok(Reassembly::Partial);
+        }
         let mut gap = None;
         match self.current {
             Some(cur) if cur.seq == h.seq => {}
@@ -198,17 +259,19 @@ impl<'m> Reassembler<'m> {
                 self.lost += 1;
                 gap = Some(cur.seq);
                 self.current = Some(h);
-                self.received = 0;
+                self.arrived.n = 0;
             }
             None => {
                 self.current = Some(h);
-                self.received = 0;
+                self.arrived.n = 0;
             }
         }
-        self.buf[h.offset as usize..end].copy_from_slice(payload);
-        self.received += payload.len();
-        if self.received >= total {
+        if !payload.is_empty() && self.arrived.add(h.offset, end as u32) {
+            self.buf[h.offset as usize..end].copy_from_slice(payload);
+        }
+        if self.arrived.is_whole(h.total) {
             self.current = None;
+            self.done = Some((h.seq, h.timestamp, h.total));
             self.complete += 1;
             return Ok(Reassembly::Complete(h));
         }
@@ -256,6 +319,87 @@ mod tests {
         assert_eq!(h.codec(), Some(Codec::Jpeg));
         assert_eq!(r.packet(&h), &data[..]);
         assert_eq!(r.complete, 1);
+    }
+
+    fn datagrams_of(framer: &mut Framer, len: usize, us: u64) -> std::vec::Vec<std::vec::Vec<u8>> {
+        let data: std::vec::Vec<u8> = (0..len).map(|i| (i % 251) as u8 ^ us as u8).collect();
+        let mut scratch = [0u8; 128];
+        let mut out = std::vec::Vec::new();
+        framer
+            .frame(
+                &MediaPacket::new(Codec::Jpeg, true, Micros(us), &data),
+                &mut scratch,
+                |d| {
+                    out.push(d.to_vec());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn a_fragment_that_comes_twice_does_not_stand_in_for_a_lost_one() {
+        let mut framer = Framer::new(128).unwrap();
+        let a = datagrams_of(&mut framer, 400, 7); // four of 100
+        let b = datagrams_of(&mut framer, 100, 9);
+        assert_eq!((a.len(), b.len()), (4, 1));
+        let mut buf = [0u8; 512];
+        let mut r = Reassembler::new(&mut buf);
+        for k in [0, 1, 1, 3] {
+            assert_eq!(r.push(&a[k]), Ok(Reassembly::Partial), "fragment {k}");
+        }
+        let Ok(Reassembly::Complete(h)) = r.push(&a[2]) else {
+            panic!("all four are here");
+        };
+        assert!(
+            r.packet(&h)
+                .iter()
+                .enumerate()
+                .all(|(i, &x)| x == (i % 251) as u8 ^ 7)
+        );
+        // and one that comes again after its packet starts nothing
+        assert_eq!(r.push(&a[3]), Ok(Reassembly::Partial));
+        assert!(matches!(r.push(&b[0]), Ok(Reassembly::Complete(_))));
+        assert_eq!((r.complete, r.lost), (2, 0));
+    }
+
+    #[test]
+    fn fragments_in_any_order_make_the_packet_once() {
+        let mut x = 0x1234_5677u32;
+        let mut below = |n: usize| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (x >> 16) as usize % n
+        };
+        let mut framer = Framer::new(128).unwrap();
+        let mut buf = [0u8; 4096];
+        let mut r = Reassembler::new(&mut buf);
+        for round in 0..2000u64 {
+            let len = below(1500);
+            let mut d = datagrams_of(&mut framer, len, round);
+            for _ in 0..below(4) {
+                let again = d[below(d.len())].clone();
+                d.push(again);
+            }
+            for i in (1..d.len()).rev() {
+                d.swap(i, below(i + 1));
+            }
+            let mut done = 0;
+            for one in &d {
+                if let Reassembly::Complete(h) = r.push(one).unwrap() {
+                    done += 1;
+                    assert_eq!(r.packet(&h).len(), len);
+                    let whole = r.packet(&h).iter().enumerate();
+                    assert!(
+                        whole
+                            .into_iter()
+                            .all(|(i, &x)| x == (i % 251) as u8 ^ round as u8)
+                    );
+                }
+            }
+            assert_eq!(done, 1, "round {round}, {len} bytes");
+        }
+        assert_eq!((r.complete, r.lost), (2000, 0));
     }
 
     #[test]

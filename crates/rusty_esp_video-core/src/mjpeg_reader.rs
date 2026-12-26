@@ -54,11 +54,15 @@ enum State {
 pub struct Reader<'m> {
     buf: &'m mut [u8],
     /// Where the bytes not yet released begin. They are moved to the front
-    /// of the buffer when a push needs the room, not at every release: a
-    /// chunk with several parts in it moved all that followed each of them.
+    /// of the buffer only when the part they begin would not fit behind
+    /// them ([`Self::make_room`]), not at every release: a chunk with several
+    /// parts in it moved all that followed each of them.
     at: usize,
     /// How many there are.
     len: usize,
+    /// The largest push so far: the last one of a part may bring this much
+    /// of the next.
+    chunk: usize,
     state: State,
     boundary: [u8; MAX_BOUNDARY_LEN],
     boundary_len: usize,
@@ -87,6 +91,7 @@ impl<'m> Reader<'m> {
             buf,
             at: 0,
             len: 0,
+            chunk: 0,
             state: State::Start,
             boundary: [0; MAX_BOUNDARY_LEN],
             boundary_len: 0,
@@ -101,13 +106,39 @@ impl<'m> Reader<'m> {
         if end > self.buf.len() {
             return Err(Error::BufferTooSmall { needed: end });
         }
+        self.chunk = self.chunk.max(bytes.len());
         if self.at + end > self.buf.len() {
-            self.buf.copy_within(self.at..self.at + self.len, 0);
-            self.at = 0;
+            self.close_up(end);
         }
         self.buf[self.at + self.len..self.at + end].copy_from_slice(bytes);
         self.len = end;
         Ok(())
+    }
+
+    /// Move the bytes not yet released to the front of the buffer, where
+    /// `need` bytes must fit. They keep their place within sixteen when there
+    /// is room for that: reads come in whole words mostly, so once the bytes
+    /// lie as the reads do every copy goes by words, and a move to the very
+    /// front would end that until the next one.
+    fn close_up(&mut self, need: usize) {
+        let mut to = self.at % 16;
+        if to + need > self.buf.len() {
+            to = 0;
+        }
+        if to != self.at {
+            self.buf.copy_within(self.at..self.at + self.len, to);
+            self.at = to;
+        }
+    }
+
+    /// Move them now if the part they begin, `whole` bytes of it, would run
+    /// out of buffer where it stands. Its headers have just been read, so
+    /// this is as few bytes as there will be: a push that found no room
+    /// halfway through a part moved all of it that had come.
+    fn make_room(&mut self, whole: usize) {
+        if self.len < whole && self.at + whole + self.chunk > self.buf.len() {
+            self.close_up(whole);
+        }
     }
 
     /// The bytes not yet released.
@@ -266,6 +297,7 @@ impl<'m> Reader<'m> {
             consumed: part_end,
         };
         self.front = Some(front);
+        self.make_room(part_end);
         Ok(self.when_whole(front))
     }
 

@@ -173,6 +173,13 @@ impl Arrived {
 
     /// Take `start..end`; false when it is not taken.
     fn add(&mut self, start: u32, end: u32) -> bool {
+        // in order: right behind the last range, and nothing stands after it
+        if let Some(last) = self.ranges[..self.n].last_mut() {
+            if last.1 == start {
+                last.1 = end;
+                return true;
+            }
+        }
         let held = &self.ranges[..self.n];
         // the first range that ends at or after `start`
         let i = held.iter().position(|r| r.1 >= start).unwrap_or(self.n);

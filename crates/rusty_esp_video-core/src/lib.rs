@@ -105,34 +105,30 @@ pub(crate) fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &str {
 /// [`fmt_u64`] for a caller that sends bytes: the digits without the walk
 /// that proves them to be UTF-8.
 ///
-/// Nine digits at a time leave the 64-bit value; the digits themselves come
-/// from 32-bit arithmetic. A 32-bit core has no 64-bit division, so dividing
-/// the `u64` by ten twice per digit was two library calls per digit.
+/// Four digits at a time leave a value of more than 32 bits, by
+/// [`div_rem_small`]; the digits themselves come from 32-bit arithmetic. A
+/// 32-bit core has no 64-bit division, so dividing the `u64` by ten twice per
+/// digit was two library calls per digit.
 pub(crate) fn fmt_u64_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
-    const NINE_DIGITS: u64 = 1_000_000_000;
     let mut i = buf.len();
-    loop {
-        // the low nine digits, or all of `v` when it fits 32 bits
-        let (mut low, full) = if let Ok(all) = u32::try_from(v) {
-            v = 0;
-            (all, false)
-        } else {
-            let high = v / NINE_DIGITS;
-            let low = (v - high * NINE_DIGITS) as u32;
-            v = high;
-            (low, true)
-        };
-        let end = i;
-        loop {
-            i -= 1;
-            buf[i] = b'0' + (low % 10) as u8;
-            low /= 10;
-            // a group with more digits above it keeps its leading zeros
-            if low == 0 && (!full || end - i == 9) {
-                break;
-            }
+    let mut top = loop {
+        if let Ok(all) = u32::try_from(v) {
+            break all;
         }
-        if !full {
+        let (high, mut four) = div_rem_small::<10_000>(v);
+        v = high;
+        // more digits stand above these: they keep their leading zeros
+        for _ in 0..4 {
+            i -= 1;
+            buf[i] = b'0' + (four % 10) as u8;
+            four /= 10;
+        }
+    };
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (top % 10) as u8;
+        top /= 10;
+        if top == 0 {
             break;
         }
     }

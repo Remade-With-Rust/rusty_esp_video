@@ -61,11 +61,13 @@ pub struct Reader<'m> {
     pub parts: u64,
 }
 
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || hay.len() < needle.len() {
-        return None;
-    }
-    hay.windows(needle.len()).position(|w| w == needle)
+/// The first `needle` in `hay`. Its first byte is looked for, and the rest
+/// compared only behind it: comparing the whole at every position called
+/// `memcmp` once per byte of the headers.
+fn find<const N: usize>(hay: &[u8], needle: &[u8; N]) -> Option<usize> {
+    let (&first, rest) = needle.split_first()?;
+    hay.windows(N)
+        .position(|w| w[0] == first && w[1..] == *rest)
 }
 
 impl<'m> Reader<'m> {
@@ -285,6 +287,34 @@ mod tests {
             .unwrap();
         }
         mp.into_sink().written().to_vec()
+    }
+
+    #[test]
+    fn the_needle_is_found_where_the_window_comparison_found_it() {
+        fn check<const N: usize>(hay: &[u8], needle: &[u8; N]) {
+            let before = if hay.len() < N {
+                None
+            } else {
+                hay.windows(N).position(|w| w == needle)
+            };
+            assert_eq!(find(hay, needle), before, "{hay:?}");
+        }
+        let mut x = 0x2545_F491u32;
+        for len in 0..200usize {
+            for _ in 0..20 {
+                let hay: std::vec::Vec<u8> = (0..len)
+                    .map(|_| {
+                        x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        b"\r\n\r\nboundary="[(x >> 24) as usize % 13]
+                    })
+                    .collect();
+                check(&hay, b"\r\n");
+                check(&hay, b"\r\n\r\n");
+                check(&hay, b"bo");
+            }
+        }
+        check(b"x; boundary=y", b"boundary=");
+        check(b"boundary", b"boundary=");
     }
 
     #[test]

@@ -169,12 +169,19 @@ impl<'m> Reader<'m> {
                     let head = &data[..end];
                     if let Some(b) = find(head, b"boundary=") {
                         let rest = &head[b + 9..];
+                        // RFC 2046 lets the token be quoted; the quotes are
+                        // not part of it, and only the closing one ends it
+                        let (rest, quoted) = match rest.strip_prefix(b"\"") {
+                            Some(inner) => (inner, true),
+                            None => (rest, false),
+                        };
                         let stop = rest
                             .iter()
-                            .position(|&c| c == b'\r' || c == b';' || c == b' ' || c == b'"')
+                            .position(|&c| {
+                                c == b'\r' || c == b'"' || (!quoted && (c == b';' || c == b' '))
+                            })
                             .unwrap_or(rest.len());
                         let token = &rest[..stop];
-                        let token = token.strip_prefix(b"\"").unwrap_or(token);
                         if token.is_empty() || token.len() > MAX_BOUNDARY_LEN {
                             return Err(Error::InvalidFormat);
                         }
@@ -482,6 +489,32 @@ mod tests {
                 assert_eq!(got, frames, "buffer {size}, chunk {chunk}");
             }
         }
+    }
+
+    #[test]
+    fn a_quoted_boundary_in_the_head_is_the_same_boundary() {
+        for (value, token) in [
+            ("boundary=\"frame\"", "frame"),
+            ("boundary=\"frame\"; charset=x", "frame"),
+            ("boundary=\"a b;c\"", "a b;c"),
+            ("boundary=frame; charset=x", "frame"),
+        ] {
+            let mut mem = [0u8; 256];
+            let mut r = Reader::new(&mut mem);
+            let stream = std::format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; {value}\r\n\r\n\
+                 --{token}\r\nContent-Length: 2\r\n\r\nok\r\n"
+            );
+            r.push(stream.as_bytes()).unwrap();
+            let p = r.next_part().unwrap().unwrap();
+            assert_eq!(r.boundary(), token.as_bytes());
+            assert_eq!(r.part(&p), b"ok");
+        }
+        let mut mem = [0u8; 256];
+        let mut r = Reader::new(&mut mem);
+        r.push(b"HTTP/1.1 200 OK\r\nx: boundary=\"\"\r\n\r\n")
+            .unwrap();
+        assert_eq!(r.next_part(), Err(Error::InvalidFormat));
     }
 
     #[test]

@@ -147,43 +147,6 @@ pub fn head_complete_from(head: &[u8], seen: usize) -> bool {
     blank_line(head, seen.saturating_sub(3)).is_some()
 }
 
-/// The first `\n` at or after `k`. On an ESP32-S3 with `pie-s3`, sixteen
-/// bytes a test on the vector unit (`rusty_esp_dsp-esp`'s `find_byte`,
-/// round 2 R12); elsewhere [`next_newline_portable`].
-fn next_newline(head: &[u8], k: usize) -> Option<usize> {
-    #[cfg(all(feature = "pie-s3", target_arch = "xtensa"))]
-    {
-        let i = rusty_esp_dsp_esp::pie_s3::find_byte(head, k, b'\n');
-        (i < head.len()).then_some(i)
-    }
-    #[cfg(not(all(feature = "pie-s3", target_arch = "xtensa")))]
-    {
-        next_newline_portable(head, k)
-    }
-}
-
-/// The first `\n` at or after `k`. Eight bytes at a time while none of
-/// them is `\n` (a byte is `\n` exactly when `byte ^ 0x0A` is zero, so the
-/// minimum of the eight XORs is non-zero), then byte by byte (W11).
-#[cfg_attr(all(feature = "pie-s3", target_arch = "xtensa"), allow(dead_code))]
-fn next_newline_portable(head: &[u8], mut k: usize) -> Option<usize> {
-    while let Some(w) = head.get(k..k + 8) {
-        let m = (w[0] ^ b'\n')
-            .min(w[1] ^ b'\n')
-            .min((w[2] ^ b'\n').min(w[3] ^ b'\n'))
-            .min(
-                (w[4] ^ b'\n')
-                    .min(w[5] ^ b'\n')
-                    .min((w[6] ^ b'\n').min(w[7] ^ b'\n')),
-            );
-        if m == 0 {
-            break;
-        }
-        k += 8;
-    }
-    head[k..].iter().position(|&b| b == b'\n').map(|i| k + i)
-}
-
 /// The value (untrimmed) of the first header line, after the request line,
 /// whose name before the first `:` is `name` once trimmed, ignoring ASCII
 /// case. A line is split and trimmed only when its first byte could begin
@@ -236,17 +199,23 @@ fn blank_line(head: &[u8], from: usize) -> Option<usize> {
     }
 }
 
-/// [`blank_line`] off the vector unit: each newline found, the three bytes
-/// before it checked (W7, W11). The oracle.
+/// [`blank_line`] off the vector unit. `k` is where the blank line could
+/// end, and what stands there says how far the next candidate is: a byte that
+/// is neither `\r` nor `\n` is in no blank line, so none ends before `k + 4`;
+/// a `\n` that ends none can only be its second byte, and a `\r` its third.
+/// Every newline was looked for, byte by byte, before (W7, W11).
 #[cfg_attr(all(feature = "pie-s3", target_arch = "xtensa"), allow(dead_code))]
 fn blank_line_portable(head: &[u8], from: usize) -> Option<usize> {
     let mut k = from + 3;
-    while k < head.len() {
-        let at = next_newline(head, k)?;
-        if head[at - 1] == b'\r' && head[at - 2] == b'\n' && head[at - 3] == b'\r' {
-            return Some(at + 1);
-        }
-        k = at + 1;
+    while let Some(&b) = head.get(k) {
+        k += match b {
+            b'\n' if head[k - 1] == b'\r' && head[k - 2] == b'\n' && head[k - 3] == b'\r' => {
+                return Some(k + 1);
+            }
+            b'\n' => 2,
+            b'\r' => 1,
+            _ => 4,
+        };
     }
     None
 }

@@ -41,6 +41,8 @@ pub const PSI_INTERVAL_PACKETS: u32 = 64;
 /// PCR lags PTS by this many 90 kHz ticks (300 ms), so decoders always see
 /// a PTS in the future.
 const PCR_DELAY_TICKS: u64 = 27_000;
+/// The same delay on the device's clock.
+const PCR_DELAY_US: u64 = 300_000;
 
 const SYNC: u8 = 0x47;
 
@@ -144,7 +146,13 @@ impl<S: PacketSink> Mux<S> {
             self.started = true;
         }
         let pts = pts_90k(packet.timestamp);
-        let pcr = pts.saturating_sub(PCR_DELAY_TICKS);
+        // before the clock starts there is nothing to show; where the 33 bits
+        // wrap, the clock wraps 300 ms behind its time stamp
+        let pcr = if packet.timestamp.0 < PCR_DELAY_US {
+            0
+        } else {
+            pts.wrapping_sub(PCR_DELAY_TICKS) & 0x1_FFFF_FFFF
+        };
         let pes_header = pes_header(pts);
         let aud: &[u8] = if starts_with_aud(packet.data) {
             &[]
@@ -584,6 +592,34 @@ mod tests {
         }
         let (_, _) = (a.into_sink(), b.into_sink());
         assert!(ours == before);
+    }
+
+    #[test]
+    fn the_clock_runs_on_where_the_time_stamp_wraps() {
+        // 33 bits of 90 kHz wrap after 26.5 hours; the clock follows its time
+        // stamp 300 ms behind, before the wrap and across it
+        const WRAP: u64 = 1 << 33;
+        let at = |ticks: u64| Micros(ticks * 100 / 9);
+        let mut ts: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut mux = Mux::new(&mut ts);
+        let au = [0u8, 0, 0, 1, 0x41, 7, 7];
+        let start = WRAP - 9_000;
+        for n in 0..12u64 {
+            let packet = MediaPacket::new(Codec::H264, false, at(start + n * 4_500), &au);
+            mux.push(&packet).unwrap();
+        }
+        let _ = mux.into_sink();
+        let r = demux::parse(&ts).unwrap();
+        assert_eq!(r.pcr.len(), 12);
+        for (n, (pcr, pts)) in r.pcr.iter().zip(&r.pts).enumerate() {
+            assert_eq!((pts + WRAP - pcr) % WRAP, PCR_DELAY_TICKS, "unit {n}");
+        }
+        // a stream's first 300 ms have no earlier clock to show
+        let mut ts: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        Mux::new(&mut ts)
+            .push(&MediaPacket::new(Codec::H264, false, at(9_000), &au))
+            .unwrap();
+        assert_eq!(demux::parse(&ts).unwrap().pcr, [0]);
     }
 
     #[test]

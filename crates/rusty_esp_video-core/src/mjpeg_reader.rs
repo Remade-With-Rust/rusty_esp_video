@@ -53,6 +53,11 @@ enum State {
 #[derive(Debug)]
 pub struct Reader<'m> {
     buf: &'m mut [u8],
+    /// Where the bytes not yet released begin. They are moved to the front
+    /// of the buffer when a push needs the room, not at every release: a
+    /// chunk with several parts in it moved all that followed each of them.
+    at: usize,
+    /// How many there are.
     len: usize,
     state: State,
     boundary: [u8; MAX_BOUNDARY_LEN],
@@ -80,6 +85,7 @@ impl<'m> Reader<'m> {
     pub fn new(buf: &'m mut [u8]) -> Self {
         Reader {
             buf,
+            at: 0,
             len: 0,
             state: State::Start,
             boundary: [0; MAX_BOUNDARY_LEN],
@@ -95,9 +101,24 @@ impl<'m> Reader<'m> {
         if end > self.buf.len() {
             return Err(Error::BufferTooSmall { needed: end });
         }
-        self.buf[self.len..end].copy_from_slice(bytes);
+        if self.at + end > self.buf.len() {
+            self.buf.copy_within(self.at..self.at + self.len, 0);
+            self.at = 0;
+        }
+        self.buf[self.at + self.len..self.at + end].copy_from_slice(bytes);
         self.len = end;
         Ok(())
+    }
+
+    /// The bytes not yet released.
+    fn data(&self) -> &[u8] {
+        &self.buf[self.at..self.at + self.len]
+    }
+
+    /// Let go of the first `n` of them.
+    fn advance(&mut self, n: usize) {
+        self.len -= n;
+        self.at = if self.len == 0 { 0 } else { self.at + n };
     }
 
     /// True once the stream has terminated.
@@ -115,14 +136,14 @@ impl<'m> Reader<'m> {
     /// The body bytes of a part reported by [`Self::next_part`].
     #[must_use]
     pub fn part(&self, info: &PartInfo) -> &[u8] {
-        &self.buf[info.start..info.end]
+        // a range from before the last release may reach past the end now
+        let bytes = self.buf.get(self.at + info.start..self.at + info.end);
+        bytes.unwrap_or_default()
     }
 
     /// Drop a part (and everything before it) from the buffer.
     pub fn release(&mut self, info: &PartInfo) {
-        let n = info.consumed.min(self.len);
-        self.buf.copy_within(n..self.len, 0);
-        self.len -= n;
+        self.advance(info.consumed.min(self.len));
         self.front = None;
     }
 
@@ -134,17 +155,18 @@ impl<'m> Reader<'m> {
                     if self.len < 5 {
                         return Ok(None);
                     }
-                    self.state = if &self.buf[..5] == b"HTTP/" {
+                    self.state = if self.data().starts_with(b"HTTP/") {
                         State::Head
                     } else {
                         State::Parts
                     };
                 }
                 State::Head => {
-                    let Some(end) = find(&self.buf[..self.len], b"\r\n\r\n") else {
+                    let data = &self.buf[self.at..self.at + self.len];
+                    let Some(end) = find(data, b"\r\n\r\n") else {
                         return Ok(None);
                     };
-                    let head = &self.buf[..end];
+                    let head = &data[..end];
                     if let Some(b) = find(head, b"boundary=") {
                         let rest = &head[b + 9..];
                         let stop = rest
@@ -159,9 +181,7 @@ impl<'m> Reader<'m> {
                         self.boundary[..token.len()].copy_from_slice(token);
                         self.boundary_len = token.len();
                     }
-                    let consumed = end + 4;
-                    self.buf.copy_within(consumed..self.len, 0);
-                    self.len -= consumed;
+                    self.advance(end + 4);
                     self.state = State::Parts;
                 }
                 State::Parts => return self.parse_part(),
@@ -174,7 +194,7 @@ impl<'m> Reader<'m> {
         if let Some(front) = self.front {
             return Ok(self.when_whole(front));
         }
-        let data = &self.buf[..self.len];
+        let data = &self.buf[self.at..self.at + self.len];
         // Skip leading CRLFs between parts.
         let mut i = 0;
         while data.get(i) == Some(&b'\r') || data.get(i) == Some(&b'\n') {
@@ -414,6 +434,53 @@ mod tests {
                 assert_eq!((a.len, a.parts, a.state), (b.len, b.parts, b.state));
             }
             assert_eq!(a.parts, 10, "each of five parts, asked for twice");
+        }
+    }
+
+    #[test]
+    fn parts_come_whole_from_wherever_in_the_buffer_they_lie() {
+        // buffers from just large enough up, so that the bytes are moved at
+        // every place a part can be cut; a part stays readable until it is
+        // released, also after a push that moved it
+        let frames: std::vec::Vec<std::vec::Vec<u8>> = (0..9usize)
+            .map(|i| {
+                (0..[3, 90, 1, 40, 200, 7, 7, 120, 60][i])
+                    .map(|k| (k * 7 + i) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: std::vec::Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let full = stream_with_head(&refs);
+        for size in [291usize, 301, 330, 350, 420, 1000, 4000] {
+            for chunk in (1..=20).chain([64, 100]) {
+                if size < 290 + chunk {
+                    continue; // the longest part and a chunk before its end
+                }
+                let mut mem = std::vec![0u8; size];
+                let mut r = Reader::new(&mut mem);
+                let (mut got, mut held) = (std::vec::Vec::new(), None);
+                for piece in full.chunks(chunk) {
+                    r.push(piece).unwrap();
+                    if let Some(p) = held.take() {
+                        got.push(r.part(&p).to_vec());
+                        r.release(&p);
+                    }
+                    held = r.next_part().unwrap();
+                    while r.len > size - 100 {
+                        // no room to hold it over another push
+                        let Some(p) = held.take() else { break };
+                        got.push(r.part(&p).to_vec());
+                        r.release(&p);
+                        held = r.next_part().unwrap();
+                    }
+                }
+                while let Some(p) = held {
+                    got.push(r.part(&p).to_vec());
+                    r.release(&p);
+                    held = r.next_part().unwrap();
+                }
+                assert_eq!(got, frames, "buffer {size}, chunk {chunk}");
+            }
         }
     }
 

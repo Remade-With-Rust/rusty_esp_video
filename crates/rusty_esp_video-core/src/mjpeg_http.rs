@@ -7,7 +7,7 @@
 
 use rusty_esp_core::error::{Error, Result};
 
-use crate::fmt_u64;
+use crate::fmt_u64_bytes;
 use crate::packet::{Codec, MediaPacket};
 use crate::sink::PacketSink;
 
@@ -82,9 +82,9 @@ impl<S: PacketSink> Multipart<S> {
             b"--",
             self.boundary.as_bytes(),
             b"\r\nContent-Type: image/jpeg\r\nContent-Length: ",
-            fmt_u64(packet.len() as u64, &mut len).as_bytes(),
+            fmt_u64_bytes(packet.len() as u64, &mut len),
             b"\r\nX-Timestamp: ",
-            fmt_u64(packet.timestamp.0, &mut at).as_bytes(),
+            fmt_u64_bytes(packet.timestamp.0, &mut at),
             b"\r\n\r\n",
             packet.data,
             b"\r\n",

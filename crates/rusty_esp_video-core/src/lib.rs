@@ -80,11 +80,18 @@ pub fn fmt_u64_pub(v: u64, buf: &mut [u8; 20]) -> &str {
 }
 
 /// Write a decimal `u64` into `buf`; returns the digits as a `&str`. No `alloc`.
+pub(crate) fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &str {
+    // Only ASCII digits were written.
+    core::str::from_utf8(fmt_u64_bytes(v, buf)).unwrap_or("0")
+}
+
+/// [`fmt_u64`] for a caller that sends bytes: the digits without the walk
+/// that proves them to be UTF-8.
 ///
 /// Nine digits at a time leave the 64-bit value; the digits themselves come
 /// from 32-bit arithmetic. A 32-bit core has no 64-bit division, so dividing
 /// the `u64` by ten twice per digit was two library calls per digit.
-pub(crate) fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+pub(crate) fn fmt_u64_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
     const NINE_DIGITS: u64 = 1_000_000_000;
     let mut i = buf.len();
     loop {
@@ -112,8 +119,7 @@ pub(crate) fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
             break;
         }
     }
-    // Only ASCII digits were written.
-    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+    &buf[i..]
 }
 
 #[cfg(test)]

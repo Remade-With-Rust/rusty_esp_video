@@ -15,7 +15,7 @@
 
 use rusty_esp_core::error::Result;
 
-use crate::fmt_u64;
+use crate::fmt_u64_bytes;
 use crate::mjpeg_http::{Gate, TOKEN_PARAM};
 use crate::sink::PacketSink;
 
@@ -342,11 +342,11 @@ fn write_response(
     let (mut status, mut len) = ([0u8; 20], [0u8; 20]);
     sink.write_pieces(&[
         b"HTTP/1.1 ",
-        fmt_u64(u64::from(code), &mut status).as_bytes(),
+        fmt_u64_bytes(u64::from(code), &mut status),
         b" ",
         reason.as_bytes(),
         headers,
-        fmt_u64(body.len() as u64, &mut len).as_bytes(),
+        fmt_u64_bytes(body.len() as u64, &mut len),
         b"\r\n\r\n",
         body,
     ])
@@ -413,7 +413,7 @@ pub enum Status {
 /// rides along as a cookie so the page's own `<img src="/stream">` passes.
 pub fn write_index(sink: &mut impl PacketSink, token: Option<&str>) -> Result<()> {
     let mut num = [0u8; 20];
-    let len = fmt_u64(INDEX_HTML.len() as u64, &mut num).as_bytes();
+    let len = fmt_u64_bytes(INDEX_HTML.len() as u64, &mut num);
     // the browser keeps the cookie for this origin only; without a token its
     // pieces are empty
     let cookie: [&[u8]; 5] = match token {
@@ -457,11 +457,11 @@ pub fn write_status(sink: &mut impl PacketSink, status: Status) -> Result<()> {
         ),
     };
     let mut num = [0u8; 20];
-    let len = fmt_u64(body.len() as u64, &mut num);
+    let len = fmt_u64_bytes(body.len() as u64, &mut num);
     sink.write_pieces(&[
         line,
         b"Connection: close\r\nContent-Length: ",
-        len.as_bytes(),
+        len,
         b"\r\n\r\n",
         body,
     ])

@@ -77,19 +77,18 @@ impl<S: PacketSink> Multipart<S> {
         if packet.codec != Codec::Jpeg || packet.is_empty() {
             return Err(Error::Unsupported);
         }
-        let mut num = [0u8; 20];
-        self.sink.write(b"--")?;
-        self.sink.write(self.boundary.as_bytes())?;
-        self.sink
-            .write(b"\r\nContent-Type: image/jpeg\r\nContent-Length: ")?;
-        self.sink
-            .write(fmt_u64(packet.len() as u64, &mut num).as_bytes())?;
-        self.sink.write(b"\r\nX-Timestamp: ")?;
-        self.sink
-            .write(fmt_u64(packet.timestamp.0, &mut num).as_bytes())?;
-        self.sink.write(b"\r\n\r\n")?;
-        self.sink.write(packet.data)?;
-        self.sink.write(b"\r\n")?;
+        let (mut len, mut at) = ([0u8; 20], [0u8; 20]);
+        self.sink.write_pieces(&[
+            b"--",
+            self.boundary.as_bytes(),
+            b"\r\nContent-Type: image/jpeg\r\nContent-Length: ",
+            fmt_u64(packet.len() as u64, &mut len).as_bytes(),
+            b"\r\nX-Timestamp: ",
+            fmt_u64(packet.timestamp.0, &mut at).as_bytes(),
+            b"\r\n\r\n",
+            packet.data,
+            b"\r\n",
+        ])?;
         self.frames += 1;
         Ok(())
     }

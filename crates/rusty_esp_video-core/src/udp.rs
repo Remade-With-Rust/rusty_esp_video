@@ -58,25 +58,28 @@ impl Framer {
         let payload_max = self.mtu - HEADER_LEN;
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
-        let mut offset = 0usize;
+        // Every datagram of the packet carries the same header but for the
+        // fragment's offset: written once, it stays in `scratch`.
+        let h = &mut scratch[..HEADER_LEN];
+        h[0..4].copy_from_slice(MAGIC);
+        h[4..8].copy_from_slice(&seq.to_be_bytes());
+        h[8..16].copy_from_slice(&packet.timestamp.0.to_be_bytes());
+        h[16..20].copy_from_slice(&total.to_be_bytes());
+        h[24] = packet.codec.tag();
+        h[25] = u8::from(packet.key);
+        h[26..28].copy_from_slice(&[0, 0]);
+        let mut left = packet.data;
         let mut count = 0usize;
         loop {
-            let take = (packet.len() - offset).min(payload_max);
-            let h = &mut scratch[..HEADER_LEN];
-            h[0..4].copy_from_slice(MAGIC);
-            h[4..8].copy_from_slice(&seq.to_be_bytes());
-            h[8..16].copy_from_slice(&packet.timestamp.0.to_be_bytes());
-            h[16..20].copy_from_slice(&total.to_be_bytes());
-            h[20..24].copy_from_slice(&(offset as u32).to_be_bytes());
-            h[24] = packet.codec.tag();
-            h[25] = u8::from(packet.key);
-            h[26..28].copy_from_slice(&[0, 0]);
-            scratch[HEADER_LEN..HEADER_LEN + take]
-                .copy_from_slice(&packet.data[offset..offset + take]);
-            emit(&scratch[..HEADER_LEN + take])?;
+            let (now, rest) = left.split_at(left.len().min(payload_max));
+            let offset = (packet.len() - left.len()) as u32;
+            scratch[20..24].copy_from_slice(&offset.to_be_bytes());
+            let datagram = &mut scratch[..HEADER_LEN + now.len()];
+            datagram[HEADER_LEN..].copy_from_slice(now);
+            emit(datagram)?;
             count += 1;
-            offset += take;
-            if offset >= packet.len() {
+            left = rest;
+            if left.is_empty() {
                 break;
             }
         }
@@ -253,6 +256,58 @@ mod tests {
         assert_eq!(h.codec(), Some(Codec::Jpeg));
         assert_eq!(r.packet(&h), &data[..]);
         assert_eq!(r.complete, 1);
+    }
+
+    #[test]
+    fn every_datagram_carries_the_whole_header() {
+        // the header written field by field for each datagram: the oracle
+        for (mtu, len) in [
+            (29usize, 0usize),
+            (29, 1),
+            (29, 40),
+            (300, 271),
+            (300, 272),
+            (300, 273),
+            (300, 544),
+            (1200, 70_000),
+        ] {
+            let data: std::vec::Vec<u8> = (0..len).map(|i| ((i * 31) >> 3) as u8).collect();
+            for (key, codec) in [(true, Codec::Jpeg), (false, Codec::H264)] {
+                let at = Micros(0x0123_4567_89AB_CDEF);
+                let pkt = MediaPacket::new(codec, key, at, &data);
+                let mut framer = Framer::new(mtu).unwrap();
+                framer.seq = u32::MAX;
+                let mut scratch = std::vec![0x5Au8; mtu + 3];
+                for seq in [u32::MAX, 0] {
+                    let mut want = std::vec::Vec::new();
+                    let mut offset = 0usize;
+                    loop {
+                        let take = (len - offset).min(mtu - HEADER_LEN);
+                        let mut d = std::vec::Vec::from(*MAGIC);
+                        d.extend(seq.to_be_bytes());
+                        d.extend(at.0.to_be_bytes());
+                        d.extend((len as u32).to_be_bytes());
+                        d.extend((offset as u32).to_be_bytes());
+                        d.extend([codec.tag(), u8::from(key), 0, 0]);
+                        d.extend(&data[offset..offset + take]);
+                        want.push(d);
+                        offset += take;
+                        if offset >= len {
+                            break;
+                        }
+                    }
+                    let mut got = std::vec::Vec::new();
+                    let n = framer
+                        .frame(&pkt, &mut scratch, |d| {
+                            got.push(d.to_vec());
+                            Ok(())
+                        })
+                        .unwrap();
+                    assert_eq!(n, want.len());
+                    assert!(got == want, "mtu {mtu} len {len} seq {seq}");
+                }
+            }
+        }
     }
 
     #[test]

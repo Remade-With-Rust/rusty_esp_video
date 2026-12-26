@@ -57,6 +57,10 @@ pub struct Reader<'m> {
     state: State,
     boundary: [u8; MAX_BOUNDARY_LEN],
     boundary_len: usize,
+    /// Bytes the part at the front of the buffer needs before it is whole,
+    /// once its headers have said so; 0 when they have not been read. Until
+    /// that many are here, reading the headers again can only say it again.
+    wanted: usize,
     /// Parts returned so far.
     pub parts: u64,
 }
@@ -80,6 +84,7 @@ impl<'m> Reader<'m> {
             state: State::Start,
             boundary: [0; MAX_BOUNDARY_LEN],
             boundary_len: 0,
+            wanted: 0,
             parts: 0,
         }
     }
@@ -118,6 +123,7 @@ impl<'m> Reader<'m> {
         let n = info.consumed.min(self.len);
         self.buf.copy_within(n..self.len, 0);
         self.len -= n;
+        self.wanted = 0;
     }
 
     /// Try to parse the next complete part from the buffered bytes.
@@ -165,6 +171,9 @@ impl<'m> Reader<'m> {
     }
 
     fn parse_part(&mut self) -> Result<Option<PartInfo>> {
+        if self.len < self.wanted {
+            return Ok(None);
+        }
         let data = &self.buf[..self.len];
         // Skip leading CRLFs between parts.
         let mut i = 0;
@@ -224,6 +233,7 @@ impl<'m> Reader<'m> {
                     needed: body_end + 2,
                 });
             }
+            self.wanted = body_end + 2;
             return Ok(None);
         }
         self.parts += 1;
@@ -365,6 +375,37 @@ mod tests {
                 }
             }
             assert_eq!(got, frames, "chunk size {chunk}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_remembers_answers_as_one_that_reads_again() {
+        let frames: std::vec::Vec<std::vec::Vec<u8>> = (0..6usize)
+            .map(|i| std::vec![b'-' + i as u8; [0, 1, 40, 300, 7, 90][i]])
+            .collect();
+        let refs: std::vec::Vec<&[u8]> = frames.iter().map(|f| f.as_slice()).collect();
+        let mut full = stream_with_head(&refs[1..]);
+        full.extend_from_slice(b"--janus-frame\r\nContent-Length: 9999\r\n\r\n....");
+        for chunk in 1..180usize {
+            let (mut ma, mut mb) = ([0u8; 700], [0u8; 700]);
+            let (mut a, mut b) = (Reader::new(&mut ma), Reader::new(&mut mb));
+            for piece in full.chunks(chunk) {
+                assert_eq!(a.push(piece), b.push(piece));
+                loop {
+                    b.wanted = 0; // forget: the reader before
+                    let (pa, pb) = (a.next_part(), b.next_part());
+                    assert_eq!(pa, pb, "chunk {chunk}");
+                    let Ok(Some(p)) = pa else { break };
+                    assert_eq!(a.part(&p), b.part(&p));
+                    // asked again before the release, the same part again
+                    b.wanted = 0;
+                    assert_eq!(a.next_part(), b.next_part());
+                    a.release(&p);
+                    b.release(&p);
+                }
+                assert_eq!((a.len, a.parts, a.state), (b.len, b.parts, b.state));
+            }
+            assert_eq!(a.parts, 10, "each of five parts, asked for twice");
         }
     }
 

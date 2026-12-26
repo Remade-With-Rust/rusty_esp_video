@@ -227,6 +227,32 @@ impl H264Payloader {
     }
 }
 
+/// `a == b`, eight bytes a step and one test a step. The comparison the
+/// language gives goes through `memcmp`, one byte and two branches at a time
+/// on a small core; the four Huffman tables every frame must match are 420
+/// bytes, and they do match.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (mut a8, mut b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    for (x, y) in (&mut a8).zip(&mut b8) {
+        let differ = (x[0] ^ y[0])
+            | (x[1] ^ y[1])
+            | (x[2] ^ y[2])
+            | (x[3] ^ y[3])
+            | (x[4] ^ y[4])
+            | (x[5] ^ y[5])
+            | (x[6] ^ y[6])
+            | (x[7] ^ y[7]);
+        if differ != 0 {
+            return false;
+        }
+    }
+    let rest = a8.remainder().iter().zip(b8.remainder());
+    rest.fold(0, |differ, (x, y)| differ | (x ^ y)) == 0
+}
+
 /// What RFC 2435 needs to know about a baseline JPEG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JpegScan<'a> {
@@ -327,14 +353,14 @@ impl<'a> JpegScan<'a> {
                         // the expected code lengths have the expected
                         // number of symbols; only others need counting, to
                         // tell a table cut short from a different one
-                        let same = codelens == expected.codelens;
+                        let same = same_bytes(codelens, expected.codelens);
                         let nsym = if same {
                             expected.symbols.len()
                         } else {
                             codelens.iter().map(|&c| usize::from(c)).sum()
                         };
                         let symbols = s.get(17..17 + nsym).ok_or(Error::InvalidFormat)?;
-                        if !same || symbols != expected.symbols {
+                        if !same || !same_bytes(symbols, expected.symbols) {
                             return Err(Error::Unsupported);
                         }
                         s = &s[17 + nsym..];
@@ -1265,6 +1291,57 @@ mod tests {
         for t in &huffman::ALL {
             let n: usize = t.codelens.iter().map(|&c| usize::from(c)).sum();
             assert_eq!(n, t.symbols.len());
+        }
+    }
+
+    #[test]
+    fn eight_bytes_a_step_is_the_same_equality() {
+        let a: std::vec::Vec<u8> = (0..180u32).map(|i| ((i * 83) >> 1) as u8).collect();
+        for n in 0..a.len() {
+            assert!(same_bytes(&a[..n], &a[..n]));
+            assert!(!same_bytes(&a[..n], &a[..n + 1]));
+            for at in 0..n {
+                let mut b = a[..n].to_vec();
+                b[at] ^= 1 << (at % 8);
+                assert!(!same_bytes(&a[..n], &b), "byte {at} of {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_differs_in_one_byte_is_refused_as_before() {
+        // every byte of the four DHT segments changed in turn, against the
+        // answers of the comparison written out as it was
+        let mut jpeg = [0u8; HEADER_RESERVE];
+        let n = write_jpeg_headers(&mut jpeg, 64, 32, 1, None, &[[9; 64]]).unwrap();
+        jpeg[n..n + 5].copy_from_slice(&[1, 2, 3, 0xFF, 0xD9]);
+        let jpeg = &jpeg[..n + 5];
+        assert!(JpegScan::parse(jpeg).is_ok());
+        let mut at = 2 + 4 + 65 + 19; // SOI, DQT, SOF0
+        for t in &huffman::ALL {
+            let len = t.symbols.len() + 17;
+            for k in 0..len {
+                for flip in [1u8, 0x10, 0xFF] {
+                    let mut bad = jpeg.to_vec();
+                    bad[at + 4 + k] ^= flip;
+                    let s = &bad[at + 4..at + 4 + len];
+                    let expected = match huffman::table_for(s[0]) {
+                        None => Error::Unsupported,
+                        Some(e) => {
+                            let nsym: usize = s[1..17].iter().map(|&c| usize::from(c)).sum();
+                            match s.get(17..17 + nsym) {
+                                None => Error::InvalidFormat,
+                                Some(sym) if &s[1..17] != e.codelens || sym != e.symbols => {
+                                    Error::Unsupported
+                                }
+                                Some(_) => unreachable!("one byte differs"),
+                            }
+                        }
+                    };
+                    assert_eq!(JpegScan::parse(&bad), Err(expected), "byte {k}");
+                }
+            }
+            at += 4 + len;
         }
     }
 

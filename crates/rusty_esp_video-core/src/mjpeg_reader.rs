@@ -57,10 +57,10 @@ pub struct Reader<'m> {
     state: State,
     boundary: [u8; MAX_BOUNDARY_LEN],
     boundary_len: usize,
-    /// Bytes the part at the front of the buffer needs before it is whole,
-    /// once its headers have said so; 0 when they have not been read. Until
-    /// that many are here, reading the headers again can only say it again.
-    wanted: usize,
+    /// The part at the front of the buffer, once its headers have been read:
+    /// it is whole when `consumed` bytes are here, and reading the headers
+    /// again, before or then, can only say the same.
+    front: Option<PartInfo>,
     /// Parts returned so far.
     pub parts: u64,
 }
@@ -84,7 +84,7 @@ impl<'m> Reader<'m> {
             state: State::Start,
             boundary: [0; MAX_BOUNDARY_LEN],
             boundary_len: 0,
-            wanted: 0,
+            front: None,
             parts: 0,
         }
     }
@@ -123,7 +123,7 @@ impl<'m> Reader<'m> {
         let n = info.consumed.min(self.len);
         self.buf.copy_within(n..self.len, 0);
         self.len -= n;
-        self.wanted = 0;
+        self.front = None;
     }
 
     /// Try to parse the next complete part from the buffered bytes.
@@ -171,8 +171,8 @@ impl<'m> Reader<'m> {
     }
 
     fn parse_part(&mut self) -> Result<Option<PartInfo>> {
-        if self.len < self.wanted {
-            return Ok(None);
+        if let Some(front) = self.front {
+            return Ok(self.when_whole(front));
         }
         let data = &self.buf[..self.len];
         // Skip leading CRLFs between parts.
@@ -227,22 +227,28 @@ impl<'m> Reader<'m> {
         let body_start = headers_start + h_end + 4;
         let body_end = body_start + length;
         // body plus the CRLF that closes the part
-        if data.len() < body_end + 2 {
-            if body_end + 2 > self.buf.len() {
-                return Err(Error::BufferTooSmall {
-                    needed: body_end + 2,
-                });
-            }
-            self.wanted = body_end + 2;
-            return Ok(None);
+        if body_end + 2 > self.buf.len() {
+            return Err(Error::BufferTooSmall {
+                needed: body_end + 2,
+            });
         }
-        self.parts += 1;
-        Ok(Some(PartInfo {
+        let front = PartInfo {
             start: body_start,
             end: body_end,
             timestamp,
             consumed: body_end + 2,
-        }))
+        };
+        self.front = Some(front);
+        Ok(self.when_whole(front))
+    }
+
+    /// `front`, counted, once all of it is here.
+    fn when_whole(&mut self, front: PartInfo) -> Option<PartInfo> {
+        if self.len < front.consumed {
+            return None;
+        }
+        self.parts += 1;
+        Some(front)
     }
 }
 
@@ -392,13 +398,13 @@ mod tests {
             for piece in full.chunks(chunk) {
                 assert_eq!(a.push(piece), b.push(piece));
                 loop {
-                    b.wanted = 0; // forget: the reader before
+                    b.front = None; // forget: the reader before
                     let (pa, pb) = (a.next_part(), b.next_part());
                     assert_eq!(pa, pb, "chunk {chunk}");
                     let Ok(Some(p)) = pa else { break };
                     assert_eq!(a.part(&p), b.part(&p));
                     // asked again before the release, the same part again
-                    b.wanted = 0;
+                    b.front = None;
                     assert_eq!(a.next_part(), b.next_part());
                     a.release(&p);
                     b.release(&p);

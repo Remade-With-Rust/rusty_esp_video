@@ -321,17 +321,35 @@ pub fn write_json(sink: &mut impl PacketSink, code: u16, body: &[u8]) -> Result<
         404 => "Not Found",
         _ => "Error",
     };
-    let mut num = [0u8; 20];
-    sink.write(b"HTTP/1.1 ")?;
-    sink.write(fmt_u64(u64::from(code), &mut num).as_bytes())?;
-    sink.write(b" ")?;
-    sink.write(reason.as_bytes())?;
-    sink.write(
+    write_response(
+        sink,
+        code,
+        reason,
         b"\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ",
-    )?;
-    sink.write(fmt_u64(body.len() as u64, &mut num).as_bytes())?;
-    sink.write(b"\r\n\r\n")?;
-    sink.write(body)
+        body,
+    )
+}
+
+/// A response in full: the status line, `headers` (from the status line's
+/// end to where the length goes), the length, `body`.
+fn write_response(
+    sink: &mut impl PacketSink,
+    code: u16,
+    reason: &str,
+    headers: &[u8],
+    body: &[u8],
+) -> Result<()> {
+    let (mut status, mut len) = ([0u8; 20], [0u8; 20]);
+    sink.write_pieces(&[
+        b"HTTP/1.1 ",
+        fmt_u64(u64::from(code), &mut status).as_bytes(),
+        b" ",
+        reason.as_bytes(),
+        headers,
+        fmt_u64(body.len() as u64, &mut len).as_bytes(),
+        b"\r\n\r\n",
+        body,
+    ])
 }
 
 /// A binary response in full: the status line, the headers, `body` as
@@ -347,19 +365,13 @@ pub fn write_octets(sink: &mut impl PacketSink, code: u16, body: &[u8]) -> Resul
         409 => "Conflict",
         _ => "Error",
     };
-    let mut num = [0u8; 20];
-    sink.write(b"HTTP/1.1 ")?;
-    let n = fmt_u64(u64::from(code), &mut num);
-    sink.write(n.as_bytes())?;
-    sink.write(b" ")?;
-    sink.write(reason.as_bytes())?;
-    sink.write(
+    write_response(
+        sink,
+        code,
+        reason,
         b"\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: ",
-    )?;
-    let len = fmt_u64(body.len() as u64, &mut num);
-    sink.write(len.as_bytes())?;
-    sink.write(b"\r\n\r\n")?;
-    sink.write(body)
+        body,
+    )
 }
 
 /// Where the body starts in a head buffer that may already hold some of it:
@@ -373,19 +385,13 @@ pub fn body_offset(head: &[u8]) -> Option<usize> {
 /// What `/update` answers with — what happened, in one line a person or a
 /// runner reads (`committed <sha256>`, or the refusal's name).
 pub fn write_plain(sink: &mut impl PacketSink, code: u16, reason: &str, body: &str) -> Result<()> {
-    let mut num = [0u8; 20];
-    sink.write(b"HTTP/1.1 ")?;
-    let n = fmt_u64(u64::from(code), &mut num);
-    sink.write(n.as_bytes())?;
-    sink.write(b" ")?;
-    sink.write(reason.as_bytes())?;
-    sink.write(
+    write_response(
+        sink,
+        code,
+        reason,
         b"\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: ",
-    )?;
-    let len = fmt_u64(body.len() as u64, &mut num);
-    sink.write(len.as_bytes())?;
-    sink.write(b"\r\n\r\n")?;
-    sink.write(body.as_bytes())
+        body.as_bytes(),
+    )
 }
 
 /// The responses that are not the stream.
@@ -407,22 +413,31 @@ pub enum Status {
 /// rides along as a cookie so the page's own `<img src="/stream">` passes.
 pub fn write_index(sink: &mut impl PacketSink, token: Option<&str>) -> Result<()> {
     let mut num = [0u8; 20];
-    let len = fmt_u64(INDEX_HTML.len() as u64, &mut num);
-    sink.write(
+    let len = fmt_u64(INDEX_HTML.len() as u64, &mut num).as_bytes();
+    // the browser keeps the cookie for this origin only; without a token its
+    // pieces are empty
+    let cookie: [&[u8]; 5] = match token {
+        Some(token) => [
+            b"Set-Cookie: ",
+            TOKEN_PARAM.as_bytes(),
+            b"=",
+            token.as_bytes(),
+            b"; Path=/; SameSite=Strict; HttpOnly\r\n",
+        ],
+        None => [b""; 5],
+    };
+    sink.write_pieces(&[
         b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n",
-    )?;
-    if let Some(token) = token {
-        // the browser keeps it for this origin only
-        sink.write(b"Set-Cookie: ")?;
-        sink.write(TOKEN_PARAM.as_bytes())?;
-        sink.write(b"=")?;
-        sink.write(token.as_bytes())?;
-        sink.write(b"; Path=/; SameSite=Strict; HttpOnly\r\n")?;
-    }
-    sink.write(b"Content-Length: ")?;
-    sink.write(len.as_bytes())?;
-    sink.write(b"\r\n\r\n")?;
-    sink.write(INDEX_HTML.as_bytes())
+        cookie[0],
+        cookie[1],
+        cookie[2],
+        cookie[3],
+        cookie[4],
+        b"Content-Length: ",
+        len,
+        b"\r\n\r\n",
+        INDEX_HTML.as_bytes(),
+    ])
 }
 
 /// A complete refusal: status line, headers, and a one-line body where a
@@ -443,14 +458,13 @@ pub fn write_status(sink: &mut impl PacketSink, status: Status) -> Result<()> {
     };
     let mut num = [0u8; 20];
     let len = fmt_u64(body.len() as u64, &mut num);
-    sink.write(line)?;
-    sink.write(b"Connection: close\r\nContent-Length: ")?;
-    sink.write(len.as_bytes())?;
-    sink.write(b"\r\n\r\n")?;
-    if !body.is_empty() {
-        sink.write(body)?;
-    }
-    Ok(())
+    sink.write_pieces(&[
+        line,
+        b"Connection: close\r\nContent-Length: ",
+        len.as_bytes(),
+        b"\r\n\r\n",
+        body,
+    ])
 }
 
 #[cfg(test)]
@@ -501,6 +515,62 @@ mod status_tests {
                 path: Path::Status(StatusQuery::Plain),
                 admitted: false
             })
+        );
+    }
+
+    #[test]
+    fn every_response_is_whole_in_one_handful_of_pieces() {
+        /// Counts the handfuls and checks nothing goes round them.
+        struct Handfuls(alloc::vec::Vec<u8>, u32);
+        impl PacketSink for Handfuls {
+            fn write(&mut self, _: &[u8]) -> Result<()> {
+                panic!("a write of its own")
+            }
+            fn write_pieces(&mut self, pieces: &[&[u8]]) -> Result<()> {
+                self.0.extend(pieces.concat());
+                self.1 += 1;
+                Ok(())
+            }
+        }
+        let one = |f: &dyn Fn(&mut Handfuls) -> Result<()>| {
+            let mut h = Handfuls(alloc::vec::Vec::new(), 0);
+            f(&mut h).unwrap();
+            assert_eq!(h.1, 1);
+            alloc::string::String::from_utf8(h.0).unwrap()
+        };
+        let index = INDEX_HTML;
+        let n = index.len();
+        assert_eq!(
+            one(&|s| write_index(s, None)),
+            alloc::format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: {n}\r\n\r\n{index}"
+            )
+        );
+        assert_eq!(
+            one(&|s| write_index(s, Some("abc"))),
+            alloc::format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nSet-Cookie: t=abc; Path=/; SameSite=Strict; HttpOnly\r\nContent-Length: {n}\r\n\r\n{index}"
+            )
+        );
+        assert_eq!(
+            one(&|s| write_plain(s, 200, "OK", "done")),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndone"
+        );
+        assert_eq!(
+            one(&|s| write_octets(s, 409, b"")),
+            "HTTP/1.1 409 Conflict\r\nContent-Type: application/octet-stream\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            one(&|s| write_json(s, 404, b"{}")),
+            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}"
+        );
+        assert_eq!(
+            one(&|s| write_status(s, Status::NotFound)),
+            "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        );
+        assert_eq!(
+            one(&|s| crate::mjpeg_http::Multipart::new(s).write_response_head()),
+            "HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=janus-frame\r\nCache-Control: no-cache, no-store\r\nPragma: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
         );
     }
 

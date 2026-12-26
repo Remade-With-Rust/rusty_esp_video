@@ -52,15 +52,15 @@ impl<S: PacketSink> Multipart<S> {
     /// the sink is a raw TCP connection; skip it when an HTTP server owns the
     /// head.
     pub fn write_response_head(&mut self) -> Result<()> {
-        self.sink.write(b"HTTP/1.1 200 OK\r\n")?;
-        self.sink
-            .write(b"Content-Type: multipart/x-mixed-replace; boundary=")?;
-        self.sink.write(self.boundary.as_bytes())?;
-        self.sink
-            .write(b"\r\nCache-Control: no-cache, no-store\r\n")?;
-        self.sink.write(b"Pragma: no-cache\r\n")?;
-        self.sink.write(b"Connection: close\r\n")?;
-        self.sink.write(b"Access-Control-Allow-Origin: *\r\n\r\n")
+        self.sink.write_pieces(&[
+            b"HTTP/1.1 200 OK\r\n",
+            b"Content-Type: multipart/x-mixed-replace; boundary=",
+            self.boundary.as_bytes(),
+            b"\r\nCache-Control: no-cache, no-store\r\n",
+            b"Pragma: no-cache\r\n",
+            b"Connection: close\r\n",
+            b"Access-Control-Allow-Origin: *\r\n\r\n",
+        ])
     }
 
     /// The value for a `Content-Type` header when an HTTP server owns the head.

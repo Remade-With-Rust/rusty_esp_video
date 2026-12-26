@@ -198,23 +198,24 @@ impl H264Payloader {
                 emit(&scratch[..HEADER_LEN + nal.len()])?;
                 count += 1;
             } else {
-                let indicator = (nal[0] & 0xE0) | FU_A;
-                let nal_type = nal[0] & 0x1F;
-                let body = &nal[1..];
-                let mut off = 0usize;
-                while off < body.len() {
-                    let take = (body.len() - off).min(frag_max);
-                    let start = off == 0;
-                    let end = off + take == body.len();
-                    self.rtp.write_header(scratch, last_nal && end, ts)?;
-                    scratch[HEADER_LEN] = indicator;
-                    scratch[HEADER_LEN + 1] =
-                        nal_type | if start { 0x80 } else { 0 } | if end { 0x40 } else { 0 };
-                    scratch[HEADER_LEN + 2..HEADER_LEN + 2 + take]
-                        .copy_from_slice(&body[off..off + take]);
-                    emit(&scratch[..HEADER_LEN + 2 + take])?;
+                // longer than `single_max`, so the body is not empty; the
+                // fragments share all but the marker, the sequence number and
+                // the start and end bits
+                let (head, mut body) = (nal[0], &nal[1..]);
+                let mut start = 0x80;
+                self.rtp.write_constants(scratch, ts);
+                scratch[HEADER_LEN] = (head & 0xE0) | FU_A;
+                while !body.is_empty() {
+                    let (now, rest) = body.split_at(body.len().min(frag_max));
+                    let end = rest.is_empty();
+                    self.rtp.write_varying(scratch, last_nal && end);
+                    scratch[HEADER_LEN + 1] = (head & 0x1F) | start | if end { 0x40 } else { 0 };
+                    let packet = &mut scratch[..HEADER_LEN + 2 + now.len()];
+                    packet[HEADER_LEN + 2..].copy_from_slice(now);
+                    emit(packet)?;
                     count += 1;
-                    off += take;
+                    body = rest;
+                    start = 0;
                 }
             }
         }

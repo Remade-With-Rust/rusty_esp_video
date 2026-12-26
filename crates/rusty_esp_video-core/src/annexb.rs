@@ -195,10 +195,16 @@ pub fn contains_idr(stream: &[u8]) -> bool {
 /// True when the access unit already begins with an access unit delimiter.
 #[must_use]
 pub fn starts_with_aud(stream: &[u8]) -> bool {
-    nal_units(stream)
-        .next()
-        .and_then(nal_unit_type)
-        .is_some_and(|t| t == nal_type::AUD)
+    let first = first_code3(stream).and_then(|i| stream.get(i + 3));
+    match first {
+        // the unit's own first byte: where the unit ends does not matter
+        Some(&b) if b != 0 => b & 0x1F == nal_type::AUD,
+        // a zero may be the next start code's, and the unit empty
+        _ => nal_units(stream)
+            .next()
+            .and_then(nal_unit_type)
+            .is_some_and(|t| t == nal_type::AUD),
+    }
 }
 
 /// Split an Annex-B stream holding several pictures into access units.
@@ -297,6 +303,30 @@ mod tests {
                 })
                 .collect();
             assert_eq!(scan3(&s), scan3_by_position(&s));
+        }
+    }
+
+    #[test]
+    fn the_first_unit_is_an_aud_whatever_follows_it() {
+        // every string of up to seven bytes that can hold a start code, an
+        // AUD, another unit, or neither
+        for len in 0..=7u32 {
+            for code in 0..5u32.pow(len) {
+                let mut c = code;
+                let mut s = std::vec::Vec::new();
+                for _ in 0..len {
+                    match c % 5 {
+                        0 => s.push(0),
+                        1 => s.extend([0, 0, 1]),
+                        2 => s.push(0x09),
+                        3 => s.push(0x65),
+                        _ => s.push(1),
+                    }
+                    c /= 5;
+                }
+                let first = nal_units(&s).next().and_then(nal_unit_type);
+                assert_eq!(starts_with_aud(&s), first == Some(nal_type::AUD), "{s:?}");
+            }
         }
     }
 

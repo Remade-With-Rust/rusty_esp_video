@@ -245,9 +245,10 @@ impl<'m> Reader<'m> {
         for header in headers.split(|&c| c == b'\n') {
             let header = header.strip_suffix(b"\r").unwrap_or(header);
             if let Some(v) = strip_header(header, b"content-length:") {
-                content_length = Some(parse_usize(v).ok_or(Error::InvalidFormat)?);
+                let n = parse_u64(v).and_then(|n| usize::try_from(n).ok());
+                content_length = Some(n.ok_or(Error::InvalidFormat)?);
             } else if let Some(v) = strip_header(header, b"x-timestamp:") {
-                timestamp = parse_usize(v).map(|n| Micros(n as u64));
+                timestamp = parse_u64(v).map(Micros);
             }
         }
         let length = content_length.ok_or(Error::Unsupported)?;
@@ -296,16 +297,16 @@ fn strip_header<'a>(line: &'a [u8], name_lower: &[u8]) -> Option<&'a [u8]> {
     Some(v)
 }
 
-fn parse_usize(v: &[u8]) -> Option<usize> {
+fn parse_u64(v: &[u8]) -> Option<u64> {
     if v.is_empty() {
         return None;
     }
-    let mut n: usize = 0;
+    let mut n: u64 = 0;
     for &c in v {
         if !c.is_ascii_digit() {
             return None;
         }
-        n = n.checked_mul(10)?.checked_add(usize::from(c - b'0'))?;
+        n = n.checked_mul(10)?.checked_add(u64::from(c - b'0'))?;
     }
     Some(n)
 }
@@ -527,6 +528,28 @@ mod tests {
                 matches!(r.next_part(), Err(Error::BufferTooSmall { .. })),
                 "{length}"
             );
+        }
+    }
+
+    #[test]
+    fn a_timestamp_is_64_bits_wide_on_every_target() {
+        // 2^32 us is 71.6 minutes: a 32-bit `usize` lost every one after it
+        for us in [
+            0u64,
+            4_294_967_295,
+            4_294_967_296,
+            432_000_000_123,
+            u64::MAX,
+        ] {
+            let mut mem = [0u8; 256];
+            let mut mp = Multipart::new(SliceSink::new(&mut mem));
+            mp.push(&MediaPacket::new(Codec::Jpeg, true, Micros(us), b"x"))
+                .unwrap();
+            let sent = mp.into_sink().written().to_vec();
+            let mut mem = [0u8; 256];
+            let mut r = Reader::new(&mut mem);
+            r.push(&sent).unwrap();
+            assert_eq!(r.next_part().unwrap().unwrap().timestamp, Some(Micros(us)));
         }
     }
 

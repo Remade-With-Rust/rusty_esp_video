@@ -9,6 +9,8 @@
 use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::time::Micros;
 
+use crate::http::blank_line;
+
 /// Longest boundary token accepted (RFC 2046 allows 70).
 pub const MAX_BOUNDARY_LEN: usize = 70;
 
@@ -194,10 +196,10 @@ impl<'m> Reader<'m> {
                 }
                 State::Head => {
                     let data = &self.buf[self.at..self.at + self.len];
-                    let Some(end) = find(data, b"\r\n\r\n") else {
+                    let Some(end) = blank_line(data, 0) else {
                         return Ok(None);
                     };
-                    let head = &data[..end];
+                    let head = &data[..end - 4];
                     if let Some(b) = find(head, b"boundary=") {
                         let rest = &head[b + 9..];
                         // RFC 2046 lets the token be quoted; the quotes are
@@ -219,7 +221,7 @@ impl<'m> Reader<'m> {
                         self.boundary[..token.len()].copy_from_slice(token);
                         self.boundary_len = token.len();
                     }
-                    self.advance(end + 4);
+                    self.advance(end);
                     self.state = State::Parts;
                 }
                 State::Parts => return self.parse_part(),
@@ -267,10 +269,10 @@ impl<'m> Reader<'m> {
             return Err(Error::InvalidFormat);
         }
         let headers_start = i + line_end + 2;
-        let Some(h_end) = find(&data[headers_start..], b"\r\n\r\n") else {
+        let Some(h_len) = blank_line(&data[headers_start..], 0) else {
             return Ok(None);
         };
-        let headers = &data[headers_start..headers_start + h_end];
+        let headers = &data[headers_start..headers_start + h_len - 4];
         let mut content_length: Option<usize> = None;
         let mut timestamp: Option<Micros> = None;
         for header in headers.split(|&c| c == b'\n') {
@@ -283,7 +285,7 @@ impl<'m> Reader<'m> {
             }
         }
         let length = content_length.ok_or(Error::Unsupported)?;
-        let body_start = headers_start + h_end + 4;
+        let body_start = headers_start + h_len;
         // body plus the CRLF that closes the part; the length is the peer's
         // word, and may be any number
         let part_end = length.saturating_add(body_start + 2);

@@ -174,7 +174,7 @@ fn header<'t>(text: &'t str, name: &str) -> Option<&'t str> {
 /// `from + 3`: found by its `\n`, checking the three bytes before it. The
 /// slice comparison it replaced (`windows(4)` against the pattern) called
 /// `memcmp` once per byte of the head (W7 of the optimization campaign).
-fn blank_line(head: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn blank_line(head: &[u8], from: usize) -> Option<usize> {
     #[cfg(all(feature = "pie-s3", target_arch = "xtensa"))]
     {
         // R13: the blank line is where `\n\r` occurs; the `\r` before the

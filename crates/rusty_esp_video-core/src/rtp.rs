@@ -10,6 +10,7 @@ use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::time::Micros;
 
 use crate::annexb::nal_units;
+use crate::div_rem_small;
 
 /// Fixed RTP header length (no CSRC, no extension).
 pub const HEADER_LEN: usize = 12;
@@ -93,9 +94,10 @@ impl Rtp {
 /// The product of a 90 kHz clock and a device timestamp passes 64 bits after
 /// six years of uptime, so the 128-bit form is the exception and not the
 /// rule: a 32-bit core does it in a library call several times the price.
+/// A million is 64 times 15,625, which [`div_rem_small`] can divide by.
 pub(crate) fn scale_micros(micros: u64, per_second: u64) -> u64 {
     match micros.checked_mul(per_second) {
-        Some(product) => product / 1_000_000,
+        Some(product) => div_rem_small::<15_625>(product >> 6).0,
         None => (u128::from(micros) * u128::from(per_second) / 1_000_000) as u64,
     }
 }

@@ -73,6 +73,23 @@ pub mod prelude {
 /// Crate version, for capability manifests and logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// `(v / D, v % D)` for a divisor of 16 bits.
+///
+/// A 32-bit core divides a `u64` in a library call of some 250 instructions.
+/// By a divisor this small it is long division in three of its own: a
+/// remainder below `D` with the next 16 bits behind it fits 32.
+pub(crate) const fn div_rem_small<const D: u16>(v: u64) -> (u64, u32) {
+    if cfg!(target_pointer_width = "64") {
+        return (v / D as u64, (v % D as u64) as u32);
+    }
+    let d = D as u32;
+    let (high, low) = ((v >> 32) as u32, v as u32);
+    let middle = ((high % d) << 16) | (low >> 16);
+    let last = ((middle % d) << 16) | (low & 0xFFFF);
+    let quotient = (((high / d) as u64) << 32) | (((middle / d) << 16) | (last / d)) as u64;
+    (quotient, last % d)
+}
+
 /// Write a decimal `u64` into `buf`; returns the digits as a `&str`. No `alloc`.
 /// Public for the backend crate's HTTP responder.
 pub fn fmt_u64_pub(v: u64, buf: &mut [u8; 20]) -> &str {
@@ -124,6 +141,43 @@ pub(crate) fn fmt_u64_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_small_division_is_the_division() {
+        fn check<const D: u16>(v: u64) {
+            let d = u64::from(D);
+            assert_eq!(
+                super::div_rem_small::<D>(v),
+                (v / d, (v % d) as u32),
+                "{v} by {D}"
+            );
+        }
+        let all = |v: u64| {
+            check::<15_625>(v);
+            check::<10_000>(v);
+            check::<1>(v);
+            check::<3>(v);
+            check::<0x8000>(v);
+            check::<0xFFFF>(v);
+        };
+        for shift in 0..64 {
+            for d in 0..3 {
+                all((1u64 << shift).wrapping_add(d));
+                all((1u64 << shift).wrapping_sub(d));
+                all((15_625u64 << shift).wrapping_sub(d));
+                all((10_000u64 << shift).wrapping_sub(d));
+            }
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            all(x >> (n % 64));
+            all(x / 15_625 * 15_625);
+            all((x / 10_000 * 10_000).wrapping_sub(1));
+        }
+    }
+
     #[test]
     fn fmt_u64_edges() {
         let mut b = [0u8; 20];

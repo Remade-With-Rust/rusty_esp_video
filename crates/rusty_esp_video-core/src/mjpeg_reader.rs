@@ -246,29 +246,34 @@ impl<'m> Reader<'m> {
         if &data[i..i + 2] != b"--" {
             return Err(Error::InvalidFormat);
         }
-        let Some(line_end) = find(&data[i..], b"\r\n") else {
-            return Ok(None);
-        };
-        let line = &data[i + 2..i + line_end];
-        if self.boundary_len == 0 {
-            // Learn the boundary from the first delimiter.
-            let token = line.strip_suffix(b"--").unwrap_or(line);
-            if token.is_empty() || token.len() > MAX_BOUNDARY_LEN {
-                return Err(Error::InvalidFormat);
-            }
-            self.boundary[..token.len()].copy_from_slice(token);
-            self.boundary_len = token.len();
-        }
-        let boundary = &self.boundary[..self.boundary_len];
-        if line == boundary {
-            // a part follows
-        } else if line.strip_suffix(b"--") == Some(boundary) {
-            self.state = State::Done;
-            return Ok(None);
-        } else {
-            return Err(Error::InvalidFormat);
-        }
-        let headers_start = i + line_end + 2;
+        let headers_start =
+            if let Some(n) = delimiter_line(&data[i + 2..], &self.boundary[..self.boundary_len]) {
+                i + 2 + n
+            } else {
+                let Some(line_end) = find(&data[i..], b"\r\n") else {
+                    return Ok(None);
+                };
+                let line = &data[i + 2..i + line_end];
+                if self.boundary_len == 0 {
+                    // Learn the boundary from the first delimiter.
+                    let token = line.strip_suffix(b"--").unwrap_or(line);
+                    if token.is_empty() || token.len() > MAX_BOUNDARY_LEN {
+                        return Err(Error::InvalidFormat);
+                    }
+                    self.boundary[..token.len()].copy_from_slice(token);
+                    self.boundary_len = token.len();
+                }
+                let boundary = &self.boundary[..self.boundary_len];
+                if line == boundary {
+                    // a part follows
+                } else if line.strip_suffix(b"--") == Some(boundary) {
+                    self.state = State::Done;
+                    return Ok(None);
+                } else {
+                    return Err(Error::InvalidFormat);
+                }
+                i + line_end + 2
+            };
         let Some(h_len) = blank_line(&data[headers_start..], 0) else {
             return Ok(None);
         };
@@ -311,6 +316,15 @@ impl<'m> Reader<'m> {
         self.parts += 1;
         Some(front)
     }
+}
+
+/// The length of the line `rest` begins with, its CRLF included, when that
+/// line is `boundary` and nothing else: every delimiter between two parts.
+/// The boundary has no CRLF in it, so the line's end need not be looked for
+/// to know this. `None` says nothing: the line is read in full then.
+fn delimiter_line(rest: &[u8], boundary: &[u8]) -> Option<usize> {
+    let after = rest.strip_prefix(boundary)?;
+    (!boundary.is_empty() && after.starts_with(b"\r\n")).then_some(boundary.len() + 2)
 }
 
 /// Case-insensitive header match; returns the trimmed value.
@@ -585,6 +599,46 @@ mod tests {
             r.push(&sent).unwrap();
             assert_eq!(r.next_part().unwrap().unwrap().timestamp, Some(Micros(us)));
         }
+    }
+
+    #[test]
+    fn a_delimiter_line_is_what_the_search_for_its_end_finds() {
+        let mut x = 0x2545_F491u32;
+        let mut pick = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as usize % n
+        };
+        let (mut yes, mut no) = (0, 0);
+        for _ in 0..200_000 {
+            let mut boundary = std::vec::Vec::new();
+            for _ in 0..pick(4) {
+                boundary.push(b"ab-\r\n"[pick(5)]);
+            }
+            if find(&boundary, b"\r\n").is_some() {
+                continue; // the reader never learns one
+            }
+            let mut rest = boundary.clone();
+            rest.truncate(pick(6));
+            for _ in 0..pick(5) {
+                rest.push(b"\r\na-"[pick(4)]);
+            }
+            let searched = find(&rest, b"\r\n")
+                .filter(|&end| !boundary.is_empty() && rest[..end] == boundary)
+                .map(|end| end + 2);
+            assert_eq!(
+                delimiter_line(&rest, &boundary),
+                searched,
+                "{rest:?} {boundary:?}"
+            );
+            if searched.is_some() {
+                yes += 1;
+            } else {
+                no += 1;
+            }
+        }
+        assert!(yes > 1_000 && no > 1_000, "{yes} {no}");
     }
 
     #[test]

@@ -57,7 +57,7 @@ use rusty_esp_signal_core::wifi::PolicyConfig;
 use rusty_esp_signal_esp::hal::netstack::{self, SOCKETS};
 use rusty_esp_video_core::esp_core::Micros;
 use rusty_esp_video_core::http::{self, Path, Request, Status, MAX_REQUEST_BYTES};
-use rusty_esp_video_core::mjpeg_http::Multipart;
+use rusty_esp_video_core::mjpeg_http::{Multipart, PART_END};
 use rusty_esp_video_core::packet::{Codec, MediaPacket};
 use rusty_esp_video_core::sink::SliceSink;
 use static_cell::StaticCell;
@@ -83,8 +83,8 @@ const AP_ADDRESS: Ipv4Cidr = Ipv4Cidr::new(Ipv4Addr::new(192, 168, 71, 1), 24);
 const AP_STATIONS: u16 = 4;
 /// Where the page is served.
 const PORT: u16 = 80;
-/// The longest response this firmware writes outside the stream: the page
-/// with its headers.
+/// The longest response this firmware writes around the pictures: the page
+/// with its headers. The stream's head and its parts' are far shorter.
 const RESPONSE_BYTES: usize = 1024;
 /// The sensor's master clock; the C driver's.
 const XCLK_HZ: u32 = 20_000_000;
@@ -92,8 +92,6 @@ const XCLK_HZ: u32 = 20_000_000;
 const RING_BYTES: usize = 64 * 1024;
 const SLOT_BYTES: usize = 32 * 1024;
 const POOL_SLOTS: usize = 2;
-/// One multipart part: its headers and a frame.
-const PART_BYTES: usize = SLOT_BYTES + 256;
 
 /// The stack's sockets and buffers live for the firmware.
 static RESOURCES: StaticCell<StackResources<SOCKETS>> = StaticCell::new();
@@ -302,7 +300,6 @@ async fn main(spawner: embassy_executor::Spawner) {
     let mut tx_buf = [0u8; 8 * 1024];
     let mut head = [0u8; MAX_REQUEST_BYTES];
     let mut response = [0u8; RESPONSE_BYTES];
-    let part = psram_bytes(PART_BYTES);
     let mut connections: u64 = 0;
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx_buf, &mut tx_buf);
@@ -349,7 +346,7 @@ async fn main(spawner: embassy_executor::Spawner) {
             let mut bytes: u64 = 0;
             let mut grab_errors: u64 = 0;
             let head_ok = {
-                let mut mp = Multipart::new(SliceSink::new(part));
+                let mut mp = Multipart::new(SliceSink::new(&mut response));
                 let ok = mp.write_response_head().is_ok();
                 let sink = mp.into_sink();
                 ok && socket.write_all(sink.written()).await.is_ok()
@@ -368,12 +365,18 @@ async fn main(spawner: embassy_executor::Spawner) {
                                 pool.release(slot).expect("release");
                                 continue;
                             };
-                            let mut mp = Multipart::new(SliceSink::new(part));
+                            // the part's head, then the picture from the
+                            // slot it lies in: the socket's buffer is the one
+                            // copy of it (it was built whole in PSRAM first)
+                            let mut mp = Multipart::new(SliceSink::new(&mut response));
                             let packet = MediaPacket::new(Codec::Jpeg, true, frame.timestamp, data);
-                            let pushed = mp.push(&packet).is_ok();
+                            let pushed = mp.push_head(&packet).is_ok();
                             let sink = mp.into_sink();
-                            let n = sink.len();
-                            let ok = pushed && socket.write_all(sink.written()).await.is_ok();
+                            let n = sink.len() + data.len() + PART_END.len();
+                            let ok = pushed
+                                && socket.write_all(sink.written()).await.is_ok()
+                                && socket.write_all(data).await.is_ok()
+                                && socket.write_all(PART_END).await.is_ok();
                             if ok {
                                 frames += 1;
                                 bytes += n as u64;

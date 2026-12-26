@@ -14,6 +14,9 @@ use crate::sink::PacketSink;
 /// The boundary string used unless the caller picks another.
 pub const DEFAULT_BOUNDARY: &str = "janus-frame";
 
+/// What ends a part, behind the picture.
+pub const PART_END: &[u8] = b"\r\n";
+
 /// A multipart JPEG stream writer.
 #[derive(Debug)]
 pub struct Multipart<S> {
@@ -72,6 +75,29 @@ impl<S: PacketSink> Multipart<S> {
         }
     }
 
+    /// Write what goes before the picture in one JPEG part, and count the
+    /// part. For a caller that hands the picture to its transport from where
+    /// it lies: `packet.data` goes next and [`PART_END`] after it, and the
+    /// three are the bytes [`Self::push`] writes. Non-JPEG packets are
+    /// refused.
+    pub fn push_head(&mut self, packet: &MediaPacket<'_>) -> Result<()> {
+        if packet.codec != Codec::Jpeg || packet.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let (mut len, mut at) = ([0u8; 20], [0u8; 20]);
+        self.sink.write_pieces(&[
+            b"--",
+            self.boundary.as_bytes(),
+            b"\r\nContent-Type: image/jpeg\r\nContent-Length: ",
+            fmt_u64_bytes(packet.len() as u64, &mut len),
+            b"\r\nX-Timestamp: ",
+            fmt_u64_bytes(packet.timestamp.0, &mut at),
+            b"\r\n\r\n",
+        ])?;
+        self.frames += 1;
+        Ok(())
+    }
+
     /// Write one JPEG part. Non-JPEG packets are refused.
     pub fn push(&mut self, packet: &MediaPacket<'_>) -> Result<()> {
         if packet.codec != Codec::Jpeg || packet.is_empty() {
@@ -87,7 +113,7 @@ impl<S: PacketSink> Multipart<S> {
             fmt_u64_bytes(packet.timestamp.0, &mut at),
             b"\r\n\r\n",
             packet.data,
-            b"\r\n",
+            PART_END,
         ])?;
         self.frames += 1;
         Ok(())
@@ -236,6 +262,37 @@ mod tests {
         assert!(n > 50_000);
     }
     use super::*;
+
+    #[test]
+    fn a_part_sent_from_where_the_picture_lies_is_the_same_part() {
+        let picture: std::vec::Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+        for boundary in [DEFAULT_BOUNDARY, "b", ""] {
+            let mut whole = Multipart::with_boundary(std::vec::Vec::new(), boundary);
+            let mut split = Multipart::with_boundary(std::vec::Vec::new(), boundary);
+            for (len, at) in [(1usize, 0u64), (9, 7), (1000, u64::MAX), (3000, 1 << 32)] {
+                let packet = MediaPacket::new(
+                    Codec::Jpeg,
+                    true,
+                    rusty_esp_core::time::Micros(at),
+                    &picture[..len],
+                );
+                whole.push(&packet).unwrap();
+                split.push_head(&packet).unwrap();
+                split.sink.extend_from_slice(packet.data);
+                split.sink.extend_from_slice(PART_END);
+                assert_eq!(whole.sink, split.sink);
+                assert_eq!(whole.frames(), split.frames());
+            }
+            // refused alike, and nothing written
+            let n = split.sink.len();
+            for (codec, data) in [(Codec::H264, &picture[..4]), (Codec::Jpeg, &[][..])] {
+                let packet = MediaPacket::new(codec, true, rusty_esp_core::time::Micros(1), data);
+                assert_eq!(split.push_head(&packet), Err(Error::Unsupported));
+                assert_eq!(whole.push(&packet), Err(Error::Unsupported));
+            }
+            assert_eq!((split.sink.len(), split.frames()), (n, 4));
+        }
+    }
 
     #[test]
     fn the_gate_takes_the_token_from_the_query_or_the_cookie_and_nowhere_else() {

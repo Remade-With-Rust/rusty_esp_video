@@ -74,8 +74,8 @@ impl Rtp {
     fn write_constants(&self, out: &mut [u8], timestamp: u32) {
         let h = &mut out[..HEADER_LEN];
         h[0] = 0x80; // V=2, P=0, X=0, CC=0
-        h[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        h[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
+        [h[4], h[5], h[6], h[7]] = timestamp.to_be_bytes();
+        [h[8], h[9], h[10], h[11]] = self.ssrc.to_be_bytes();
     }
 
     /// The rest of the header: the marker and the sequence number, which
@@ -83,7 +83,7 @@ impl Rtp {
     fn write_varying(&mut self, out: &mut [u8], marker: bool) {
         let h = &mut out[..4];
         h[1] = self.payload_type | if marker { 0x80 } else { 0 };
-        h[2..4].copy_from_slice(&self.seq.to_be_bytes());
+        [h[2], h[3]] = self.seq.to_be_bytes();
         self.seq = self.seq.wrapping_add(1);
     }
 }
@@ -458,8 +458,8 @@ impl JpegPayloader {
         let mut repeated = HEADER_LEN + 8;
         if let Some(ri) = info.restart_interval {
             let r = &mut scratch[repeated..repeated + 4];
-            r[..2].copy_from_slice(&ri.to_be_bytes());
-            r[2..].copy_from_slice(&0xFFFFu16.to_be_bytes()); // F=1, L=1, count=0x3FFF
+            [r[0], r[1]] = ri.to_be_bytes();
+            [r[2], r[3]] = [0xFF, 0xFF]; // F=1, L=1, count=0x3FFF
             repeated += 4;
         }
         // the first packet alone carries the tables, where the others have
@@ -469,7 +469,7 @@ impl JpegPayloader {
         let t = &mut scratch[p..p + 4];
         t[0] = 0; // MBZ
         t[1] = 0; // precision: 8-bit tables
-        t[2..].copy_from_slice(&((64 * n) as u16).to_be_bytes());
+        [t[2], t[3]] = ((64 * n) as u16).to_be_bytes();
         p += 4;
         for t in &info.qtables[..n] {
             scratch[p..p + 64].copy_from_slice(t);
@@ -481,7 +481,8 @@ impl JpegPayloader {
             let (now, rest) = left.split_at(left.len().min(scratch.len() - p));
             let off = (info.scan.len() - left.len()) as u32;
             self.rtp.write_varying(scratch, rest.is_empty());
-            scratch[HEADER_LEN + 1..HEADER_LEN + 4].copy_from_slice(&off.to_be_bytes()[1..]);
+            let at = &mut scratch[HEADER_LEN + 1..HEADER_LEN + 4];
+            [_, at[0], at[1], at[2]] = off.to_be_bytes();
             scratch[p..p + now.len()].copy_from_slice(now);
             emit(&scratch[..p + now.len()])?;
             count += 1;

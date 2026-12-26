@@ -59,21 +59,23 @@ impl Framer {
         let seq = self.seq;
         self.seq = self.seq.wrapping_add(1);
         // Every datagram of the packet carries the same header but for the
-        // fragment's offset: written once, it stays in `scratch`.
+        // fragment's offset: written once, it stays in `scratch`. The fields are
+        // stored byte by byte: a slice copy of four can become a call.
         let h = &mut scratch[..HEADER_LEN];
-        h[0..4].copy_from_slice(MAGIC);
-        h[4..8].copy_from_slice(&seq.to_be_bytes());
-        h[8..16].copy_from_slice(&packet.timestamp.0.to_be_bytes());
-        h[16..20].copy_from_slice(&total.to_be_bytes());
+        [h[0], h[1], h[2], h[3]] = *MAGIC;
+        [h[4], h[5], h[6], h[7]] = seq.to_be_bytes();
+        [h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]] = packet.timestamp.0.to_be_bytes();
+        [h[16], h[17], h[18], h[19]] = total.to_be_bytes();
         h[24] = packet.codec.tag();
         h[25] = u8::from(packet.key);
-        h[26..28].copy_from_slice(&[0, 0]);
+        [h[26], h[27]] = [0, 0];
         let mut left = packet.data;
         let mut count = 0usize;
         loop {
             let (now, rest) = left.split_at(left.len().min(payload_max));
             let offset = (packet.len() - left.len()) as u32;
-            scratch[20..24].copy_from_slice(&offset.to_be_bytes());
+            let at = &mut scratch[20..24];
+            [at[0], at[1], at[2], at[3]] = offset.to_be_bytes();
             let datagram = &mut scratch[..HEADER_LEN + now.len()];
             datagram[HEADER_LEN..].copy_from_slice(now);
             emit(datagram)?;

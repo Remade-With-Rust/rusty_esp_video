@@ -258,7 +258,9 @@ fn strip_header<'a>(line: &'a [u8], name_lower: &[u8]) -> Option<&'a [u8]> {
         return None;
     }
     let (name, rest) = line.split_at(name_lower.len());
-    if !name.eq_ignore_ascii_case(name_lower) {
+    // the colon that ends the name first: another header seldom has one at
+    // the same place, and `Content-Type` agrees with `content-length` for long
+    if name.last() != name_lower.last() || !name.eq_ignore_ascii_case(name_lower) {
         return None;
     }
     let mut v = rest;

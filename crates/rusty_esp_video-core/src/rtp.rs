@@ -56,7 +56,7 @@ impl Rtp {
     /// Convert a device timestamp to this stream's clock, wrapping.
     #[must_use]
     pub fn timestamp(&self, micros: Micros) -> u32 {
-        ((u128::from(micros.0) * u128::from(self.clock_hz)) / 1_000_000) as u32
+        scale_micros(micros.0, u64::from(self.clock_hz)) as u32
     }
 
     /// Write a header for the next packet into `out[..12]` and advance the sequence.
@@ -71,6 +71,18 @@ impl Rtp {
         out[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
         self.seq = self.seq.wrapping_add(1);
         Ok(())
+    }
+}
+
+/// `micros * per_second / 1_000_000`, exact at every width.
+///
+/// The product of a 90 kHz clock and a device timestamp passes 64 bits after
+/// six years of uptime, so the 128-bit form is the exception and not the
+/// rule: a 32-bit core does it in a library call several times the price.
+pub(crate) fn scale_micros(micros: u64, per_second: u64) -> u64 {
+    match micros.checked_mul(per_second) {
+        Some(product) => product / 1_000_000,
+        None => (u128::from(micros) * u128::from(per_second) / 1_000_000) as u64,
     }
 }
 
@@ -837,6 +849,27 @@ mod tests {
         assert_eq!(h.payload_type, 96);
         assert_eq!(h.ssrc, 0xDEADBEEF);
         assert_eq!(r.seq(), 0, "wrapped");
+    }
+
+    #[test]
+    fn scaled_micros_are_the_128_bit_answer() {
+        let wide = |m: u64, r: u64| (u128::from(m) * u128::from(r) / 1_000_000) as u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..20_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let m = x >> (n % 64);
+            for r in [0, 1, 8_000, 90_000, 250_000, u64::from(u32::MAX), x] {
+                assert_eq!(scale_micros(m, r), wide(m, r), "{m} * {r}");
+                // the last product that fits and the first that does not
+                if let Some(edge) = u64::MAX.checked_div(r) {
+                    for m in [edge.wrapping_sub(1), edge, edge.wrapping_add(1)] {
+                        assert_eq!(scale_micros(m, r), wide(m, r), "{m} * {r}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

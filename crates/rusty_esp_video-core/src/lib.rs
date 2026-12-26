@@ -129,7 +129,7 @@ mod tests {
 
     #[test]
     fn fmt_u64_agrees_with_the_standard_formatter() {
-        let mut check = |v: u64| {
+        let check = |v: u64| {
             let mut b = [0u8; 20];
             assert_eq!(super::fmt_u64(v, &mut b), std::format!("{v}"));
         };

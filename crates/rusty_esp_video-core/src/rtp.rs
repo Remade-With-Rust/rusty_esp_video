@@ -183,15 +183,19 @@ impl H264Payloader {
             return Err(Error::BufferTooSmall { needed: self.mtu });
         }
         let ts = self.rtp.timestamp(timestamp);
-        let nals: usize = nal_units(access_unit).count();
-        if nals == 0 {
+        // One walk of the access unit: a NAL unit goes out once the walk has
+        // said whether another follows, which is all the marker needs.
+        let mut nals = nal_units(access_unit);
+        let mut next = nals.next();
+        if next.is_none() {
             return Err(Error::InvalidFormat);
         }
         let single_max = self.mtu - HEADER_LEN;
         let frag_max = self.mtu - HEADER_LEN - 2;
         let mut count = 0usize;
-        for (i, nal) in nal_units(access_unit).enumerate() {
-            let last_nal = i + 1 == nals;
+        while let Some(nal) = next {
+            next = nals.next();
+            let last_nal = next.is_none();
             if nal.len() <= single_max {
                 self.rtp.write_header(scratch, last_nal, ts)?;
                 scratch[HEADER_LEN..HEADER_LEN + nal.len()].copy_from_slice(nal);
@@ -1043,6 +1047,90 @@ mod tests {
                         assert_eq!(run(true), run(false), "mtu {mtu} scan {scan_len}");
                     }
                 }
+            }
+        }
+    }
+
+    /// [`H264Payloader::packetize`] as it was, two walks of the access unit
+    /// and every header field for every packet: the oracle.
+    fn h264_packetize_before(
+        rtp: &mut Rtp,
+        mtu: usize,
+        access_unit: &[u8],
+        timestamp: Micros,
+        out: &mut std::vec::Vec<std::vec::Vec<u8>>,
+    ) -> Result<usize> {
+        let ts = rtp.timestamp(timestamp);
+        let nals: usize = nal_units(access_unit).count();
+        if nals == 0 {
+            return Err(Error::InvalidFormat);
+        }
+        let before = out.len();
+        for (i, nal) in nal_units(access_unit).enumerate() {
+            let last_nal = i + 1 == nals;
+            let mut head = [0u8; HEADER_LEN];
+            if nal.len() <= mtu - HEADER_LEN {
+                rtp.write_header(&mut head, last_nal, ts)?;
+                out.push([&head[..], nal].concat());
+                continue;
+            }
+            let body = &nal[1..];
+            let mut off = 0usize;
+            while off < body.len() {
+                let take = (body.len() - off).min(mtu - HEADER_LEN - 2);
+                let end = off + take == body.len();
+                rtp.write_header(&mut head, last_nal && end, ts)?;
+                let fu = [
+                    (nal[0] & 0xE0) | FU_A,
+                    (nal[0] & 0x1F) | if off == 0 { 0x80 } else { 0 } | if end { 0x40 } else { 0 },
+                ];
+                out.push([&head[..], &fu, &body[off..off + take]].concat());
+                off += take;
+            }
+        }
+        Ok(out.len() - before)
+    }
+
+    #[test]
+    fn h264_packets_are_the_ones_two_walks_made() {
+        let mut seed = 7u32;
+        for mtu in [15usize, 16, 40, 300, 1200] {
+            for round in 0..60u32 {
+                seed = seed.wrapping_add(0x9E37_79B9);
+                // NAL units of awkward lengths, some empty, trailing zeros,
+                // bytes before the first start code, or no start code at all
+                let r = noise(seed, 16);
+                let mut au = noise(seed ^ 1, usize::from(r[0] % 3));
+                for k in 0..usize::from(r[1] % 6) {
+                    au.extend(&[0u8, 0, 0, 1][usize::from(r[2 + k] & 1)..]);
+                    let len = match r[7 + k] % 5 {
+                        0 => 0,
+                        1 => mtu - HEADER_LEN + usize::from(r[k] % 3) - 1,
+                        2 => mtu - HEADER_LEN - 1,
+                        3 => 3 * mtu,
+                        _ => usize::from(r[k]),
+                    };
+                    let mut nal = noise(seed ^ (k as u32 + 9), len);
+                    if round % 3 == 0 {
+                        nal.iter_mut().for_each(|b| *b &= 0x83);
+                    }
+                    au.extend(nal);
+                }
+                let at = Micros(u64::from(seed) << 9);
+                let mut old = Rtp::new(seed, 96, 90_000, 65_530);
+                let mut want = std::vec::Vec::new();
+                let want_n = h264_packetize_before(&mut old, mtu, &au, at, &mut want);
+                let new = Rtp::new(seed, 96, 90_000, 65_530);
+                let mut p = H264Payloader::new(new, mtu).unwrap();
+                let mut got = std::vec::Vec::new();
+                let mut scratch = std::vec![0xA5u8; mtu];
+                let got_n = p.packetize(&au, at, &mut scratch, |b| {
+                    got.push(b.to_vec());
+                    Ok(())
+                });
+                assert_eq!(got_n, want_n);
+                assert!(got == want, "mtu {mtu} seed {seed}");
+                assert_eq!(p.rtp.seq(), old.seq());
             }
         }
     }

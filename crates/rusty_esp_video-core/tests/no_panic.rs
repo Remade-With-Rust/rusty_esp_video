@@ -5,6 +5,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use rusty_esp_video_core::annexb;
+use rusty_esp_video_core::mjpeg_reader::Reader;
 use rusty_esp_video_core::mpegts::demux;
 use rusty_esp_video_core::rtp::{self, JpegDepayloader, JpegScan};
 use rusty_esp_video_core::udp::{self, Reassembler};
@@ -92,6 +93,38 @@ fn udp_framing_never_panics() {
         });
         check("Reassembler::push", &datagram, || {
             let _ = reasm.push(&datagram);
+        });
+    }
+}
+
+#[test]
+fn the_multipart_reader_never_panics() {
+    let mut rng = Lcg(0x71D0_0004);
+    let good = b"HTTP/1.1 200 OK\r\nContent-Type: multipart/x-mixed-replace; boundary=f\r\n\r\n\
+        --f\r\nContent-Type: image/jpeg\r\nContent-Length: 12\r\nX-Timestamp: 7\r\n\r\nabcdefghijkl\r\n\
+        --f\r\nContent-Length: 18446744073709551600\r\n\r\nabc\r\n--f--\r\n";
+    for i in 0..20_000 {
+        // the stream above, from its start or from its first or second part,
+        // with bytes overwritten and cut anywhere, in random pieces
+        let from = [0, 72, 155][i % 3];
+        let mut stream = good[from..].to_vec();
+        for _ in 0..rng.below(4) {
+            let at = rng.below(stream.len());
+            stream[at] = b"\r\n-\":;0f= 9\xFF"[rng.below(12)];
+        }
+        stream.truncate(rng.below(stream.len()) + 1);
+        let (mut mem, step) = (vec![0u8; 64 + rng.below(400)], 1 + rng.below(90));
+        check("mjpeg_reader::Reader", &stream, || {
+            let mut r = Reader::new(&mut mem);
+            for piece in stream.chunks(step) {
+                if r.push(piece).is_err() {
+                    break;
+                }
+                while let Ok(Some(p)) = r.next_part() {
+                    let _ = r.part(&p).len();
+                    r.release(&p);
+                }
+            }
         });
     }
 }

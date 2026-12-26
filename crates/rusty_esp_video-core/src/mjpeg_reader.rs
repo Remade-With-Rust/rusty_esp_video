@@ -252,18 +252,17 @@ impl<'m> Reader<'m> {
         }
         let length = content_length.ok_or(Error::Unsupported)?;
         let body_start = headers_start + h_end + 4;
-        let body_end = body_start + length;
-        // body plus the CRLF that closes the part
-        if body_end + 2 > self.buf.len() {
-            return Err(Error::BufferTooSmall {
-                needed: body_end + 2,
-            });
+        // body plus the CRLF that closes the part; the length is the peer's
+        // word, and may be any number
+        let part_end = length.saturating_add(body_start + 2);
+        if part_end > self.buf.len() {
+            return Err(Error::BufferTooSmall { needed: part_end });
         }
         let front = PartInfo {
             start: body_start,
-            end: body_end,
+            end: part_end - 2,
             timestamp,
-            consumed: body_end + 2,
+            consumed: part_end,
         };
         self.front = Some(front);
         Ok(self.when_whole(front))
@@ -515,6 +514,20 @@ mod tests {
         r.push(b"HTTP/1.1 200 OK\r\nx: boundary=\"\"\r\n\r\n")
             .unwrap();
         assert_eq!(r.next_part(), Err(Error::InvalidFormat));
+    }
+
+    #[test]
+    fn a_part_longer_than_the_address_space_is_refused() {
+        for length in [usize::MAX, usize::MAX - 2, usize::MAX - 40, usize::MAX / 2] {
+            let mut mem = [0u8; 128];
+            let mut r = Reader::new(&mut mem);
+            r.push(std::format!("--x\r\nContent-Length: {length}\r\n\r\nabc").as_bytes())
+                .unwrap();
+            assert!(
+                matches!(r.next_part(), Err(Error::BufferTooSmall { .. })),
+                "{length}"
+            );
+        }
     }
 
     #[test]

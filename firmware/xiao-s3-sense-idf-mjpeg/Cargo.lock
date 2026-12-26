@@ -1149,15 +1149,15 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty_esp_core"
-version = "0.1.2"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70563ca3f8e8ebb1b72543705030bdf152e01221b794f077c112fb4e0b681b6c"
+checksum = "eb12b849e7dff56f2b29f05dadfa3254ceaf7c79de6ee9a13a953fb21a0cf4b1"
 
 [[package]]
 name = "rusty_esp_dsp"
-version = "0.1.1"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9301a927de1afec792f07068e9f222a5327ea5d55c4b29c53a29478d2293d951"
+checksum = "9f91657b7de450ebdcc4154c0f309d3468fd99211f185a44ce94dccc19a9b8d4"
 dependencies = [
  "libm",
  "rusty_esp_core",
@@ -1165,9 +1165,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_image-core"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cad8b0d928de7155f84d2340ba52a3ec50cdf9c69db9f03cb00c387071b9916"
+checksum = "f53810525d828fcfc28310b2e11f59f5bfe20b5cf1f09717d4b6c2584aaa4ad3"
 dependencies = [
  "embedded-hal 1.0.0",
  "rusty_esp_core",
@@ -1176,9 +1176,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_image-esp"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb6fa95e15c4d9764ab72ac05fbfa23a353947a93b598b9cf06dedbc56c0313c"
+checksum = "f4f6102b99d8ee1cba1ba391197125fd61e27c929bffc3709f7abb636f5e8b08"
 dependencies = [
  "esp-idf-sys",
  "rusty_esp_image-core",
@@ -1186,7 +1186,7 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_video-core"
-version = "0.1.2"
+version = "0.1.7"
 dependencies = [
  "rusty_esp_core",
  "rusty_esp_image-core",
@@ -1195,16 +1195,16 @@ dependencies = [
 
 [[package]]
 name = "rusty_esp_video-esp"
-version = "0.1.2"
+version = "0.1.7"
 dependencies = [
  "rusty_esp_video-core",
 ]
 
 [[package]]
 name = "rusty_h264"
-version = "0.14.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbb2ab8d07183ba1d866da7406389d1cd1a0bfc4e3aaf233b6898999b22674c6"
+checksum = "4ef074c5754773a86c4e749b6ee5149e337c06797a087d5d47aea97701482f9c"
 dependencies = [
  "rusty_h264-common",
  "rusty_h264-decoder",
@@ -1213,9 +1213,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_h264-common"
-version = "0.14.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ac00c7ea77d77ebdb9e6c546954d058e5c55d3fca07adc7994136628c217919"
+checksum = "ebddfa2476fec476ab121ca86f91ccef53b5468c87240334dba50fb9336d6f11"
 dependencies = [
  "bytemuck",
  "once_cell",
@@ -1225,18 +1225,18 @@ dependencies = [
 
 [[package]]
 name = "rusty_h264-decoder"
-version = "0.14.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa508f74bc21a256f48625a5fa25cd678ec3a4382e0af7b65a7c7a25cb47fd8f"
+checksum = "06cbe74e470565903843c02b80c414b659ce6cf2cf780a9f17989756d695684d"
 dependencies = [
  "rusty_h264-common",
 ]
 
 [[package]]
 name = "rusty_h264-encoder"
-version = "0.14.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08396baa00207203cdb68e78b59eff9b10ad3895b505a12338667fdea3205da4"
+checksum = "8624804c35dfd5e832a16fb68bde3794d2e21d92d22d4820f6d3d7c7daddb747"
 dependencies = [
  "rusty_h264-common",
 ]

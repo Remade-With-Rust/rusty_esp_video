@@ -80,13 +80,35 @@ pub fn fmt_u64_pub(v: u64, buf: &mut [u8; 20]) -> &str {
 }
 
 /// Write a decimal `u64` into `buf`; returns the digits as a `&str`. No `alloc`.
+///
+/// Nine digits at a time leave the 64-bit value; the digits themselves come
+/// from 32-bit arithmetic. A 32-bit core has no 64-bit division, so dividing
+/// the `u64` by ten twice per digit was two library calls per digit.
 pub(crate) fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+    const NINE_DIGITS: u64 = 1_000_000_000;
     let mut i = buf.len();
     loop {
-        i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
+        // the low nine digits, or all of `v` when it fits 32 bits
+        let (mut low, full) = if let Ok(all) = u32::try_from(v) {
+            v = 0;
+            (all, false)
+        } else {
+            let high = v / NINE_DIGITS;
+            let low = (v - high * NINE_DIGITS) as u32;
+            v = high;
+            (low, true)
+        };
+        let end = i;
+        loop {
+            i -= 1;
+            buf[i] = b'0' + (low % 10) as u8;
+            low /= 10;
+            // a group with more digits above it keeps its leading zeros
+            if low == 0 && (!full || end - i == 9) {
+                break;
+            }
+        }
+        if !full {
             break;
         }
     }
@@ -103,5 +125,37 @@ mod tests {
         assert_eq!(super::fmt_u64(7, &mut b), "7");
         assert_eq!(super::fmt_u64(1234567890, &mut b), "1234567890");
         assert_eq!(super::fmt_u64(u64::MAX, &mut b), "18446744073709551615");
+    }
+
+    #[test]
+    fn fmt_u64_agrees_with_the_standard_formatter() {
+        let mut check = |v: u64| {
+            let mut b = [0u8; 20];
+            assert_eq!(super::fmt_u64(v, &mut b), std::format!("{v}"));
+        };
+        // around every power of ten and of two, where groups and widths change
+        let mut p = 1u64;
+        for _ in 0..20 {
+            for d in 0..3 {
+                check(p.wrapping_add(d));
+                check(p.wrapping_sub(d));
+            }
+            p = p.wrapping_mul(10);
+        }
+        for shift in 0..64 {
+            check(1 << shift);
+            check((1 << shift) - 1);
+        }
+        for k in 1..=18 {
+            check(k * 1_000_000_000);
+            check(k * 1_000_000_000 + 7);
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(x >> (n % 64));
+        }
     }
 }

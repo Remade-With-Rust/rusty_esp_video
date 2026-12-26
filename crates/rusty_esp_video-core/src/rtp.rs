@@ -324,9 +324,17 @@ impl<'a> JpegScan<'a> {
                             &s[1..17],
                             huffman::table_for(s[0]).ok_or(Error::Unsupported)?,
                         );
-                        let nsym: usize = codelens.iter().map(|&c| usize::from(c)).sum();
+                        // the expected code lengths have the expected
+                        // number of symbols; only others need counting, to
+                        // tell a table cut short from a different one
+                        let same = codelens == expected.codelens;
+                        let nsym = if same {
+                            expected.symbols.len()
+                        } else {
+                            codelens.iter().map(|&c| usize::from(c)).sum()
+                        };
                         let symbols = s.get(17..17 + nsym).ok_or(Error::InvalidFormat)?;
-                        if codelens != expected.codelens || symbols != expected.symbols {
+                        if !same || symbols != expected.symbols {
                             return Err(Error::Unsupported);
                         }
                         s = &s[17 + nsym..];

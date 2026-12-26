@@ -687,3 +687,92 @@ killing-C's signed updates gave `http::Request` a `Put` and `Path` an
 `Update`; `rusty_esp_video-esp`'s std server (`net.rs`) matched neither and no
 Track A cell compiled. It serves only GETs, and a Track A cell takes its
 updates elsewhere, so both are `405 Method Not Allowed`. Found building C6.
+
+## Fewer instructions on the shipping paths (2026-12-26)
+
+Counted, not timed: an RV32IMAC simulator that counts every instruction, and
+callgrind on x86-64, over twelve instruments with fixed fixtures (real QVGA
+JPEGs, mixed sizes, two H.264 pictures, 28 request heads). Every output is
+hashed; no hash moved. `s` is what the firmwares ship; `z` and `3` were
+counted too and are in each commit's message.
+
+- **64-bit arithmetic on a 32-bit core.** `fmt_u64` takes nine digits at a
+  time from a `u32`; RTP and pacer time scaling is 64-bit until it would
+  overflow (six years of uptime at 90 kHz).
+- **Headers written once.** RTP/JPEG packets, datagrams and FU-A fragments
+  rewrite only the marker, the sequence number and the offset.
+- **What is known is not proved again.** A matching Huffman table is not
+  counted, the four are compared eight bytes a step, and digits do not go
+  through UTF-8 validation.
+- **The multipart reader.** A part's headers are read once, not at every TCP
+  chunk; released bytes are left behind instead of moved over; `find` and the
+  header names are refused at one byte.
+- **One write a response.** `PacketSink::write_pieces` (default: one `write`
+  each) and a gathering `TcpSink`. The Track A server sets no-delay, so each
+  `write` was a system call and a segment.
+- **The start-code scan** steps over bytes that rule a code out, and the H.264
+  packetizer walks the access unit once instead of twice. (`pie-s3` has the
+  vector scan already.)
+- **The blank line** that ends a request head is looked for four bytes a step.
+- **MPEG-TS packets** are cut by kind; `starts_with_aud` reads one byte. No
+  firmware here ships the mux today.
+
+System calls on a loopback socket, equal bytes:
+
+| `write` calls | before | after |
+|---|---:|---:|
+| one `/stream` part | 9 | **3** |
+| stream head | 7 | **1** |
+| JSON / octets | 8 | **1** |
+| page | 5 | **1** |
+| a refusal | 4 | **1** |
+
+| instructions, RV32 `s` | before | after | | `z` | `3` | x86-64 `3` |
+|---|---:|---:|---:|---:|---:|---:|
+| /stream parts, 48 frames into a slice | 709,375 | 676,700 | **-4.6 %** | -5.2 % | -3.8 % | -9.5 % |
+| /stream parts, socket sink | 66,197 | 39,296 | **-40.6 %** | -36.1 % | -46.3 % | -17.6 % |
+| 28 requests, slice | 211,036 | 160,251 | **-24.1 %** | -22.4 % | -22.5 % | -10.2 % |
+| 28 requests, socket | 188,968 | 139,903 | **-26.0 %** | -23.2 % | -23.7 % | -10.1 % |
+| RTP/JPEG, QVGA | 606,281 | 529,955 | **-12.6 %** | -13.8 % | -13.9 % | -42.3 % |
+| RTP/JPEG, mixed sizes | 826,674 | 764,961 | **-7.5 %** | -9.0 % | -8.2 % | -30.8 % |
+| raw datagrams, 48 JPEG + 96 PCM | 736,454 | 733,058 | **-0.5 %** | +4.3 % | -0.4 % | -1.0 % |
+| multipart reader, QVGA in TCP chunks | 679,416 | 226,684 | **-66.6 %** | -73.8 % | -63.3 % | -69.6 % |
+| multipart reader, mixed sizes | 1,259,534 | 904,181 | **-28.2 %** | -35.3 % | -25.7 % | -52.8 % |
+| receivers | 653,761 | 665,229 | **+1.8 %** | +1.2 % | +1.7 % | +12.2 % |
+| H.264 over RTP, 32 units | 8,664,640 | 2,469,518 | **-71.5 %** | -71.1 % | -71.6 % | -82.4 % |
+| H.264 in TS, 32 units | 7,893,041 | 2,448,714 | **-69.0 %** | -67.1 % | -69.3 % | -81.2 % |
+
+**What got dearer.** The list of pieces costs the core side 0.7 % of a
+`/stream` part and 10 % of its headers, less than the writes it removes. The
+raw receiver keeps the ranges that have arrived (the duplicate-fragment fix):
+the receivers' row. At `z` the raw sender counts 4.3 % more, about 95
+instructions a datagram: the inliner gives up on its header code there. It was
+18 % until the header fields were stored instead of copied. On x86-64 the
+32-bit digits cost 6 % of the `/stream` row and 14 % of the socket one, repaid
+by the later steps.
+
+**Fixed on the way**, each with a test that failed before:
+
+- `mjpeg_reader` refused every quoted boundary (`boundary="frame"`).
+- `mjpeg_reader` panicked on a `Content-Length` near `usize::MAX`.
+- `mjpeg_reader` lost `X-Timestamp` above 2^32 us on a 32-bit target.
+- `rtp` panicked on a JPEG whose only quantization table has identifier 1.
+- `udp` took a repeated fragment for a missing one and handed out a packet
+  with a hole in it as complete.
+- `mpegts` held the PCR at zero for 300 ms after the 33-bit clock wrapped.
+
+**Refuted, not in the tree.**
+
+- The TS table packets worked out by the compiler: +0.27 % at `s`, +0.46 %
+  at `3`, -1.67 % at `z`.
+- Header lines cut out only when one could be the header: requests +4.7 % at
+  `s`, +21 % on x86-64, -4.3 % at `z`.
+- A skip-ahead search for the session cookie: branches on what the request
+  carries beside the token; not tried.
+- FU-A headers written once is -0.07 % at `s`: kept for its shape, no win.
+
+**The instrument.** A copy costs up to a third more when its two ends are not
+aligned alike, and unrelated changes move static buffers, so the fixtures sit
+on 16 bytes. What is left is about 4,200 instructions on the `/stream`
+instrument (0.6 %) from one header literal's place in rodata; read a step
+below that on that row as nothing.

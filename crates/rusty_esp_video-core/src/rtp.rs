@@ -374,7 +374,9 @@ impl<'a> JpegScan<'a> {
                 }
                 0xDA => {
                     let (w, h, mut type_) = dims.ok_or(Error::InvalidFormat)?;
-                    if qcount == 0 {
+                    // the luminance uses the first table: one under
+                    // identifier 1 alone is as good as none
+                    if qtables[0].is_empty() {
                         return Err(Error::InvalidFormat);
                     }
                     if restart.is_some() {
@@ -1343,6 +1345,27 @@ mod tests {
             }
             at += 4 + len;
         }
+    }
+
+    #[test]
+    fn a_jpeg_without_its_first_quantization_table_is_refused() {
+        let mut jpeg = [0u8; HEADER_RESERVE];
+        let n = write_jpeg_headers(&mut jpeg, 64, 32, 1, None, &[[9; 64]]).unwrap();
+        jpeg[n..n + 5].copy_from_slice(&[1, 2, 3, 0xFF, 0xD9]);
+        let jpeg = &mut jpeg[..n + 5];
+        let mut p = JpegPayloader::new(7, 100, 400).unwrap();
+        let mut scratch = [0u8; 400];
+        assert_eq!(
+            p.packetize(jpeg, Micros(0), &mut scratch, |_| Ok(())),
+            Ok(1)
+        );
+        // the one table under identifier 1: nothing for the luminance to use
+        jpeg[6] = 1;
+        assert_eq!(
+            p.packetize(jpeg, Micros(0), &mut scratch, |_| Ok(())),
+            Err(Error::InvalidFormat)
+        );
+        assert_eq!(JpegScan::parse(jpeg), Err(Error::InvalidFormat));
     }
 
     #[test]

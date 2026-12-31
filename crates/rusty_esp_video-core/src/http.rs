@@ -171,41 +171,12 @@ fn header<'t>(text: &'t str, name: &str) -> Option<&'t str> {
 }
 
 /// The offset just past the first `\r\n\r\n` that ends at or after
-/// `from + 3`: found by its `\n`, checking the three bytes before it. The
-/// slice comparison it replaced (`windows(4)` against the pattern) called
-/// `memcmp` once per byte of the head (W7 of the optimization campaign).
-pub(crate) fn blank_line(head: &[u8], from: usize) -> Option<usize> {
-    #[cfg(all(feature = "pie-s3", target_arch = "xtensa"))]
-    {
-        // R13: the blank line is where `\n\r` occurs; the `\r` before the
-        // pair and the `\n` after it finish the `\r\n\r\n`. A pair at
-        // `i` is the pattern at `i - 1`, which must start at `from` or
-        // later: the search starts at `from + 1`.
-        let mut j = from + 1;
-        loop {
-            let i = rusty_esp_dsp_esp::pie_s3::find_pair(head, j, b'\n', b'\r');
-            if i >= head.len() {
-                return None;
-            }
-            if head[i - 1] == b'\r' && head.get(i + 2) == Some(&b'\n') {
-                return Some(i + 3);
-            }
-            j = i + 1;
-        }
-    }
-    #[cfg(not(all(feature = "pie-s3", target_arch = "xtensa")))]
-    {
-        blank_line_portable(head, from)
-    }
-}
-
-/// [`blank_line`] off the vector unit. `k` is where the blank line could
+/// `from + 3`. `k` is where the blank line could
 /// end, and what stands there says how far the next candidate is: a byte that
 /// is neither `\r` nor `\n` is in no blank line, so none ends before `k + 4`;
 /// a `\n` that ends none can only be its second byte, and a `\r` its third.
 /// Every newline was looked for, byte by byte, before (W7, W11).
-#[cfg_attr(all(feature = "pie-s3", target_arch = "xtensa"), allow(dead_code))]
-fn blank_line_portable(head: &[u8], from: usize) -> Option<usize> {
+pub(crate) fn blank_line(head: &[u8], from: usize) -> Option<usize> {
     let mut k = from + 3;
     while let Some(&b) = head.get(k) {
         k += match b {

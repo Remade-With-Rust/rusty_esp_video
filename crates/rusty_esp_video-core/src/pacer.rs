@@ -12,6 +12,8 @@
 
 use rusty_esp_core::time::Micros;
 
+use crate::rtp::scale_micros;
+
 /// Admits at most `fps` frames per second.
 ///
 /// The rule is the generic cell rate algorithm: each admitted frame moves a
@@ -139,8 +141,7 @@ impl Budget {
             return true;
         }
         if let Some(last) = self.last {
-            let refill = (u128::from(now.since(last)) * u128::from(self.bytes_per_second)
-                / 1_000_000) as u64;
+            let refill = scale_micros(now.since(last), self.bytes_per_second);
             self.tokens = self.tokens.saturating_add(refill).min(self.burst_bytes);
         }
         self.last = Some(now);

@@ -687,3 +687,136 @@ killing-C's signed updates gave `http::Request` a `Put` and `Path` an
 `Update`; `rusty_esp_video-esp`'s std server (`net.rs`) matched neither and no
 Track A cell compiled. It serves only GETs, and a Track A cell takes its
 updates elsewhere, so both are `405 Method Not Allowed`. Found building C6.
+
+## Fewer instructions on the shipping paths (2026-12-26)
+
+Counted, not timed: an RV32IMAC simulator that counts every instruction, and
+callgrind on x86-64, over two sets of instruments with fixed fixtures
+(real QVGA JPEGs, mixed sizes, two H.264 pictures, 28 request heads). Every output is
+hashed; no hash moved, but for the reader's on RV32 where its time stamps
+above 2^32 us were fixed. `s` is what the firmwares ship; `z` and `3` were
+counted too and are in each commit's message.
+
+- **64-bit arithmetic on a 32-bit core.** `fmt_u64` takes its digits from a
+  `u32`, four at a time while the value is longer; RTP and pacer time scaling
+  is 64-bit until it would overflow (six years of uptime at 90 kHz). Both
+  divide by 16 bits (`div_rem_small`: three 32-bit divisions, no library).
+- **One copy of a picture, not two.** The page firmware built every part in a
+  second PSRAM buffer and gave that to the socket. It now sends the part's
+  head (`Multipart::push_head`), the picture from its slot, and the end.
+- **Headers written once.** RTP/JPEG packets, datagrams and FU-A fragments
+  rewrite only the marker, the sequence number and the offset.
+- **What is known is not proved again.** A matching Huffman table is not
+  counted, the four are compared eight bytes a step, and digits do not go
+  through UTF-8 validation.
+- **The multipart reader.** A part's headers are read once, not at every TCP
+  chunk; the blank line is looked for four bytes a step, and a delimiter is
+  compared instead of searched. Released bytes are left behind; what follows
+  is moved when its headers say it would not fit, a push that finds no room
+  being the exception, and keeps its place within sixteen bytes so that word copies stay word copies.
+- **One write a response.** `PacketSink::write_pieces` (default: one `write`
+  each) and a gathering `TcpSink`. The Track A server sets no-delay, so each
+  `write` was a system call and a segment.
+- **The start-code scan** steps over bytes that rule a code out, and the H.264
+  packetizer walks the access unit once instead of twice. (`pie-s3` has the
+  vector scan already.) A library improvement: only the `rtp_send` example
+  calls it, no firmware and no other crate here.
+- **The blank line** that ends a request head is looked for four bytes a step,
+  and the target is cut at its `?` once, for the gate and the path.
+- **MPEG-TS packets** are cut by kind; `starts_with_aud` reads one byte. No
+  firmware here ships the mux today.
+
+System calls on a loopback socket, equal bytes:
+
+| `write` calls | before | after |
+|---|---:|---:|
+| one `/stream` part | 9 | **3** |
+| stream head | 7 | **1** |
+| JSON / octets, up to about 600 bytes (two above) | 8 | **1** |
+| page | 5 | **1** |
+| a refusal | 4 | **1** |
+
+| instructions, RV32 `s` | before | after | | `z` | `3` | x86-64 `3` |
+|---|---:|---:|---:|---:|---:|---:|
+| /stream parts, 48 frames into a slice | 709,375 | 676,700 | **-4.6 %** | -5.2 % | -3.8 % | -9.5 % |
+| /stream parts, socket sink | 66,197 | 39,296 | **-40.6 %** | -36.1 % | -46.3 % | -17.6 % |
+| 28 requests, slice | 211,036 | 160,251 | **-24.1 %** | -22.4 % | -22.5 % | -10.2 % |
+| 28 requests, socket | 188,968 | 139,903 | **-26.0 %** | -23.2 % | -23.7 % | -10.1 % |
+| RTP/JPEG, QVGA | 606,281 | 529,955 | **-12.6 %** | -13.8 % | -13.9 % | -42.3 % |
+| RTP/JPEG, mixed sizes | 826,674 | 764,961 | **-7.5 %** | -9.0 % | -8.2 % | -30.8 % |
+| raw datagrams, 48 JPEG + 96 PCM | 736,454 | 733,058 | **-0.5 %** | +4.3 % | -0.4 % | -0.25 % |
+| multipart reader, QVGA in TCP chunks | 679,416 | 226,684 | **-66.6 %** | -73.8 % | -63.3 % | -69.6 % |
+| multipart reader, mixed sizes | 1,259,534 | 904,181 | **-28.2 %** | -35.3 % | -25.7 % | -52.8 % |
+| receivers | 653,761 | 665,229 | **+1.8 %** | +1.2 % | +1.7 % | +12.2 % |
+| H.264 over RTP, 32 units | 8,664,640 | 2,469,518 | **-71.5 %** | -71.1 % | -71.6 % | -82.4 % |
+| H.264 in TS, 32 units | 7,893,041 | 2,448,714 | **-69.0 %** | -67.1 % | -69.3 % | -81.2 % |
+
+The table above is the tree as of the first round. A second set of
+instruments was written by a reviewer, with larger pictures, the callers' own
+buffer and read sizes, and voice alone through the raw sender; the final tree
+against the start:
+
+| instructions, RV32 `s` | before | after | | `z` | `3` | x86-64 `3` |
+|---|---:|---:|---:|---:|---:|---:|
+| page firmware, 24 VGA pictures into the socket buffer | 2,703,359 | 1,348,262 | **-50.1 %** | -49.9 % | -50.1 % | -47.1 % |
+| page firmware, QVGA | 673,851 | 280,882 | **-58.3 %** | -57.5 % | -58.7 % | -44.0 % |
+| /stream parts, VGA, socket sink | 35,236 | 18,076 | **-48.7 %** | -42.8 % | -41.7 % | -28.0 % |
+| 35 requests, slice | 233,989 | 169,885 | **-27.4 %** | -31.8 % | -23.5 % | -12.7 % |
+| 35 requests, socket | 197,754 | 137,125 | **-30.7 %** | -34.4 % | -27.8 % | -13.8 % |
+| RTP/JPEG, VGA | 1,915,110 | 1,816,457 | **-5.2 %** | -6.6 % | -5.1 % | -30.4 % |
+| RTP/JPEG, QVGA | 539,307 | 452,642 | **-16.1 %** | -16.0 % | -15.9 % | -50.7 % |
+| raw datagrams, 200 voice blocks | 209,351 | 208,353 | **-0.5 %** | -16.3 % | -0.5 % | +0.9 % |
+| reader, VGA, 512 KiB buffer, 16 KiB reads | 5,100,321 | 2,271,525 | **-55.5 %** | -59.4 % | -54.3 % | -55.6 % |
+| reader, VGA, 512 KiB, 4 KiB reads | 5,530,955 | 2,291,124 | **-58.6 %** | -65.3 % | -56.2 % | -70.8 % |
+| reader, QVGA, 512 KiB, 4 KiB reads | 5,439,671 | 2,087,534 | **-61.6 %** | -66.8 % | -60.0 % | -59.6 % |
+| reader, VGA, 64 KiB, 16 KiB reads | 5,100,321 | 2,574,123 | **-49.5 %** | -54.0 % | -48.2 % | -51.0 % |
+| raw receiver alone | 162,658 | 170,542 | **+4.8 %** | +4.3 % | +4.1 % | +32.3 % |
+
+The page firmware was built for the S3 (Xtensa, release), not run on a board.
+Its rows hold the copy into the socket's 8 KiB buffer, which
+stays. The reader and the receiver run on hosts: x86-64 is their column.
+
+**What got dearer.** The list of pieces costs the core side 0.7 % of a
+`/stream` part and 10 % of its headers, less than the writes it removes. The
+raw receiver keeps the ranges that have arrived (the duplicate-fragment fix):
+the last row above, and more than the mixed receivers' row says, because that
+one is half RTP. It was +50.8 % on x86-64 until a fragment in order was taken
+without the search. At `z` the raw sender counts 4.3 % more, about 95
+instructions a datagram: the inliner gives up on its header code there. It was
+18 % until the header fields were stored instead of copied. On x86-64 the
+32-bit digits cost 6 % of the `/stream` row and 14 % of the socket one, repaid
+by the later steps.
+
+**Fixed on the way**, each with a test that failed before:
+
+- `mjpeg_reader` refused every quoted boundary (`boundary="frame"`).
+- `mjpeg_reader` panicked on a `Content-Length` near `usize::MAX`.
+- `mjpeg_reader` lost `X-Timestamp` above 2^32 us on a 32-bit target.
+- `rtp` panicked on a JPEG whose only quantization table has identifier 1.
+- `udp` took a repeated fragment for a missing one and handed out a packet
+  with a hole in it as complete.
+- `mpegts` held the PCR at zero for 300 ms after the 33-bit clock wrapped.
+
+**Refuted, not in the tree.**
+
+- The TS table packets worked out by the compiler: +0.27 % at `s`, +0.46 %
+  at `3`, -1.67 % at `z`.
+- Header lines cut out only when one could be the header: requests +4.7 % at
+  `s`, +21 % on x86-64, -4.3 % at `z`.
+- A skip-ahead search for the session cookie: branches on what the request
+  carries beside the token; not tried.
+- FU-A headers written once is -0.07 % at `s`: kept for its shape, no win.
+- A datagram's header written once (`Framer`) is -0.28 % on pictures but
+  -0.1 % on voice, which is all a shipping caller sends: no win by itself. It
+  stays, because with the header fields stored one by one, writing the header
+  again for each datagram counts +3.5 % on voice and +1.2 % on pictures.
+- Leaving released bytes behind until a push found no room (the reader's first
+  form) lost with a buffer of one or two parts: +12 % at 64 KiB. Replaced.
+- `find` looking for the first byte: +1 % on x86-64, where the reader runs.
+  The two searches it was for no longer use it.
+
+**The instrument.** A copy costs up to a third more when its two ends are not
+aligned alike, and unrelated changes move static buffers, so the fixtures sit
+on 16 bytes. What is left is about 4,200 instructions on the `/stream`
+instrument (0.6 %) from one header literal's place in rodata; read a step
+below that on that row as nothing.

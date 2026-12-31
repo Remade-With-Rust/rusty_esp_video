@@ -73,6 +73,23 @@ pub mod prelude {
 /// Crate version, for capability manifests and logs.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// `(v / D, v % D)` for a divisor of 16 bits.
+///
+/// A 32-bit core divides a `u64` in a library call of some 250 instructions.
+/// By a divisor this small it is long division in three of its own: a
+/// remainder below `D` with the next 16 bits behind it fits 32.
+pub(crate) const fn div_rem_small<const D: u16>(v: u64) -> (u64, u32) {
+    if cfg!(target_pointer_width = "64") {
+        return (v / D as u64, (v % D as u64) as u32);
+    }
+    let d = D as u32;
+    let (high, low) = ((v >> 32) as u32, v as u32);
+    let middle = ((high % d) << 16) | (low >> 16);
+    let last = ((middle % d) << 16) | (low & 0xFFFF);
+    let quotient = (((high / d) as u64) << 32) | (((middle / d) << 16) | (last / d)) as u64;
+    (quotient, last % d)
+}
+
 /// Write a decimal `u64` into `buf`; returns the digits as a `&str`. No `alloc`.
 /// Public for the backend crate's HTTP responder.
 pub fn fmt_u64_pub(v: u64, buf: &mut [u8; 20]) -> &str {
@@ -80,22 +97,83 @@ pub fn fmt_u64_pub(v: u64, buf: &mut [u8; 20]) -> &str {
 }
 
 /// Write a decimal `u64` into `buf`; returns the digits as a `&str`. No `alloc`.
-pub(crate) fn fmt_u64(mut v: u64, buf: &mut [u8; 20]) -> &str {
+pub(crate) fn fmt_u64(v: u64, buf: &mut [u8; 20]) -> &str {
+    // Only ASCII digits were written.
+    core::str::from_utf8(fmt_u64_bytes(v, buf)).unwrap_or("0")
+}
+
+/// [`fmt_u64`] for a caller that sends bytes: the digits without the walk
+/// that proves them to be UTF-8.
+///
+/// Four digits at a time leave a value of more than 32 bits, by
+/// [`div_rem_small`]; the digits themselves come from 32-bit arithmetic. A
+/// 32-bit core has no 64-bit division, so dividing the `u64` by ten twice per
+/// digit was two library calls per digit.
+pub(crate) fn fmt_u64_bytes(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
     let mut i = buf.len();
+    let mut top = loop {
+        if let Ok(all) = u32::try_from(v) {
+            break all;
+        }
+        let (high, mut four) = div_rem_small::<10_000>(v);
+        v = high;
+        // more digits stand above these: they keep their leading zeros
+        for _ in 0..4 {
+            i -= 1;
+            buf[i] = b'0' + (four % 10) as u8;
+            four /= 10;
+        }
+    };
     loop {
         i -= 1;
-        buf[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-        if v == 0 {
+        buf[i] = b'0' + (top % 10) as u8;
+        top /= 10;
+        if top == 0 {
             break;
         }
     }
-    // Only ASCII digits were written.
-    core::str::from_utf8(&buf[i..]).unwrap_or("0")
+    &buf[i..]
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_small_division_is_the_division() {
+        fn check<const D: u16>(v: u64) {
+            let d = u64::from(D);
+            assert_eq!(
+                super::div_rem_small::<D>(v),
+                (v / d, (v % d) as u32),
+                "{v} by {D}"
+            );
+        }
+        let all = |v: u64| {
+            check::<15_625>(v);
+            check::<10_000>(v);
+            check::<1>(v);
+            check::<3>(v);
+            check::<0x8000>(v);
+            check::<0xFFFF>(v);
+        };
+        for shift in 0..64 {
+            for d in 0..3 {
+                all((1u64 << shift).wrapping_add(d));
+                all((1u64 << shift).wrapping_sub(d));
+                all((15_625u64 << shift).wrapping_sub(d));
+                all((10_000u64 << shift).wrapping_sub(d));
+            }
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..50_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            all(x >> (n % 64));
+            all(x / 15_625 * 15_625);
+            all((x / 10_000 * 10_000).wrapping_sub(1));
+        }
+    }
+
     #[test]
     fn fmt_u64_edges() {
         let mut b = [0u8; 20];
@@ -103,5 +181,37 @@ mod tests {
         assert_eq!(super::fmt_u64(7, &mut b), "7");
         assert_eq!(super::fmt_u64(1234567890, &mut b), "1234567890");
         assert_eq!(super::fmt_u64(u64::MAX, &mut b), "18446744073709551615");
+    }
+
+    #[test]
+    fn fmt_u64_agrees_with_the_standard_formatter() {
+        let check = |v: u64| {
+            let mut b = [0u8; 20];
+            assert_eq!(super::fmt_u64(v, &mut b), std::format!("{v}"));
+        };
+        // around every power of ten and of two, where groups and widths change
+        let mut p = 1u64;
+        for _ in 0..20 {
+            for d in 0..3 {
+                check(p.wrapping_add(d));
+                check(p.wrapping_sub(d));
+            }
+            p = p.wrapping_mul(10);
+        }
+        for shift in 0..64 {
+            check(1 << shift);
+            check((1 << shift) - 1);
+        }
+        for k in 1..=18 {
+            check(k * 1_000_000_000);
+            check(k * 1_000_000_000 + 7);
+        }
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..20_000 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            check(x >> (n % 64));
+        }
     }
 }

@@ -11,6 +11,19 @@ use rusty_esp_core::error::{Error, Result};
 pub trait PacketSink {
     /// Write all of `bytes`.
     fn write(&mut self, bytes: &[u8]) -> Result<()>;
+
+    /// Write `pieces` one after the other: the same bytes as a
+    /// [`write`](Self::write) of each, which is what this does. A sink that
+    /// pays for every write (a socket: a system call, and with no-delay set a
+    /// segment of its own) overrides it to pay once for the short ones.
+    fn write_pieces(&mut self, pieces: &[&[u8]]) -> Result<()> {
+        for piece in pieces {
+            if !piece.is_empty() {
+                self.write(piece)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A sink over a caller-owned slice; refuses to overflow it.
@@ -90,6 +103,10 @@ impl PacketSink for alloc::vec::Vec<u8> {
 impl<S: PacketSink + ?Sized> PacketSink for &mut S {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         (**self).write(bytes)
+    }
+
+    fn write_pieces(&mut self, pieces: &[&[u8]]) -> Result<()> {
+        (**self).write_pieces(pieces)
     }
 }
 

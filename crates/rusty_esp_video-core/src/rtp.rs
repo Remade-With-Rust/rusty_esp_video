@@ -10,6 +10,7 @@ use rusty_esp_core::error::{Error, Result};
 use rusty_esp_core::time::Micros;
 
 use crate::annexb::nal_units;
+use crate::div_rem_small;
 
 /// Fixed RTP header length (no CSRC, no extension).
 pub const HEADER_LEN: usize = 12;
@@ -56,7 +57,7 @@ impl Rtp {
     /// Convert a device timestamp to this stream's clock, wrapping.
     #[must_use]
     pub fn timestamp(&self, micros: Micros) -> u32 {
-        ((u128::from(micros.0) * u128::from(self.clock_hz)) / 1_000_000) as u32
+        scale_micros(micros.0, u64::from(self.clock_hz)) as u32
     }
 
     /// Write a header for the next packet into `out[..12]` and advance the sequence.
@@ -64,13 +65,40 @@ impl Rtp {
         if out.len() < HEADER_LEN {
             return Err(Error::BufferTooSmall { needed: HEADER_LEN });
         }
-        out[0] = 0x80; // V=2, P=0, X=0, CC=0
-        out[1] = self.payload_type | if marker { 0x80 } else { 0 };
-        out[2..4].copy_from_slice(&self.seq.to_be_bytes());
-        out[4..8].copy_from_slice(&timestamp.to_be_bytes());
-        out[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
-        self.seq = self.seq.wrapping_add(1);
+        self.write_constants(out, timestamp);
+        self.write_varying(out, marker);
         Ok(())
+    }
+
+    /// The header fields every packet of one frame shares. `out` holds a
+    /// whole header.
+    fn write_constants(&self, out: &mut [u8], timestamp: u32) {
+        let h = &mut out[..HEADER_LEN];
+        h[0] = 0x80; // V=2, P=0, X=0, CC=0
+        [h[4], h[5], h[6], h[7]] = timestamp.to_be_bytes();
+        [h[8], h[9], h[10], h[11]] = self.ssrc.to_be_bytes();
+    }
+
+    /// The rest of the header: the marker and the sequence number, which
+    /// advances. `out` holds a whole header.
+    fn write_varying(&mut self, out: &mut [u8], marker: bool) {
+        let h = &mut out[..4];
+        h[1] = self.payload_type | if marker { 0x80 } else { 0 };
+        [h[2], h[3]] = self.seq.to_be_bytes();
+        self.seq = self.seq.wrapping_add(1);
+    }
+}
+
+/// `micros * per_second / 1_000_000`, exact at every width.
+///
+/// The product of a 90 kHz clock and a device timestamp passes 64 bits after
+/// six years of uptime, so the 128-bit form is the exception and not the
+/// rule: a 32-bit core does it in a library call several times the price.
+/// A million is 64 times 15,625, which [`div_rem_small`] can divide by.
+pub(crate) fn scale_micros(micros: u64, per_second: u64) -> u64 {
+    match micros.checked_mul(per_second) {
+        Some(product) => div_rem_small::<15_625>(product >> 6).0,
+        None => (u128::from(micros) * u128::from(per_second) / 1_000_000) as u64,
     }
 }
 
@@ -157,43 +185,74 @@ impl H264Payloader {
             return Err(Error::BufferTooSmall { needed: self.mtu });
         }
         let ts = self.rtp.timestamp(timestamp);
-        let nals: usize = nal_units(access_unit).count();
-        if nals == 0 {
+        // One walk of the access unit: a NAL unit goes out once the walk has
+        // said whether another follows, which is all the marker needs.
+        let mut nals = nal_units(access_unit);
+        let mut next = nals.next();
+        if next.is_none() {
             return Err(Error::InvalidFormat);
         }
         let single_max = self.mtu - HEADER_LEN;
         let frag_max = self.mtu - HEADER_LEN - 2;
         let mut count = 0usize;
-        for (i, nal) in nal_units(access_unit).enumerate() {
-            let last_nal = i + 1 == nals;
+        while let Some(nal) = next {
+            next = nals.next();
+            let last_nal = next.is_none();
             if nal.len() <= single_max {
                 self.rtp.write_header(scratch, last_nal, ts)?;
                 scratch[HEADER_LEN..HEADER_LEN + nal.len()].copy_from_slice(nal);
                 emit(&scratch[..HEADER_LEN + nal.len()])?;
                 count += 1;
             } else {
-                let indicator = (nal[0] & 0xE0) | FU_A;
-                let nal_type = nal[0] & 0x1F;
-                let body = &nal[1..];
-                let mut off = 0usize;
-                while off < body.len() {
-                    let take = (body.len() - off).min(frag_max);
-                    let start = off == 0;
-                    let end = off + take == body.len();
-                    self.rtp.write_header(scratch, last_nal && end, ts)?;
-                    scratch[HEADER_LEN] = indicator;
-                    scratch[HEADER_LEN + 1] =
-                        nal_type | if start { 0x80 } else { 0 } | if end { 0x40 } else { 0 };
-                    scratch[HEADER_LEN + 2..HEADER_LEN + 2 + take]
-                        .copy_from_slice(&body[off..off + take]);
-                    emit(&scratch[..HEADER_LEN + 2 + take])?;
+                // longer than `single_max`, so the body is not empty; the
+                // fragments share all but the marker, the sequence number and
+                // the start and end bits
+                let (head, mut body) = (nal[0], &nal[1..]);
+                let mut start = 0x80;
+                self.rtp.write_constants(scratch, ts);
+                scratch[HEADER_LEN] = (head & 0xE0) | FU_A;
+                while !body.is_empty() {
+                    let (now, rest) = body.split_at(body.len().min(frag_max));
+                    let end = rest.is_empty();
+                    self.rtp.write_varying(scratch, last_nal && end);
+                    scratch[HEADER_LEN + 1] = (head & 0x1F) | start | if end { 0x40 } else { 0 };
+                    let packet = &mut scratch[..HEADER_LEN + 2 + now.len()];
+                    packet[HEADER_LEN + 2..].copy_from_slice(now);
+                    emit(packet)?;
                     count += 1;
-                    off += take;
+                    body = rest;
+                    start = 0;
                 }
             }
         }
         Ok(count)
     }
+}
+
+/// `a == b`, eight bytes a step and one test a step. The comparison the
+/// language gives goes through `memcmp`, one byte and two branches at a time
+/// on a small core; the four Huffman tables every frame must match are 420
+/// bytes, and they do match.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let (mut a8, mut b8) = (a.chunks_exact(8), b.chunks_exact(8));
+    for (x, y) in (&mut a8).zip(&mut b8) {
+        let differ = (x[0] ^ y[0])
+            | (x[1] ^ y[1])
+            | (x[2] ^ y[2])
+            | (x[3] ^ y[3])
+            | (x[4] ^ y[4])
+            | (x[5] ^ y[5])
+            | (x[6] ^ y[6])
+            | (x[7] ^ y[7]);
+        if differ != 0 {
+            return false;
+        }
+    }
+    let rest = a8.remainder().iter().zip(b8.remainder());
+    rest.fold(0, |differ, (x, y)| differ | (x ^ y)) == 0
 }
 
 /// What RFC 2435 needs to know about a baseline JPEG.
@@ -293,9 +352,17 @@ impl<'a> JpegScan<'a> {
                             &s[1..17],
                             huffman::table_for(s[0]).ok_or(Error::Unsupported)?,
                         );
-                        let nsym: usize = codelens.iter().map(|&c| usize::from(c)).sum();
+                        // the expected code lengths have the expected
+                        // number of symbols; only others need counting, to
+                        // tell a table cut short from a different one
+                        let same = same_bytes(codelens, expected.codelens);
+                        let nsym = if same {
+                            expected.symbols.len()
+                        } else {
+                            codelens.iter().map(|&c| usize::from(c)).sum()
+                        };
                         let symbols = s.get(17..17 + nsym).ok_or(Error::InvalidFormat)?;
-                        if codelens != expected.codelens || symbols != expected.symbols {
+                        if !same || !same_bytes(symbols, expected.symbols) {
                             return Err(Error::Unsupported);
                         }
                         s = &s[17 + nsym..];
@@ -309,7 +376,9 @@ impl<'a> JpegScan<'a> {
                 }
                 0xDA => {
                     let (w, h, mut type_) = dims.ok_or(Error::InvalidFormat)?;
-                    if qcount == 0 {
+                    // the luminance uses the first table: one under
+                    // identifier 1 alone is as good as none
+                    if qtables[0].is_empty() {
                         return Err(Error::InvalidFormat);
                     }
                     if restart.is_some() {
@@ -377,45 +446,50 @@ impl JpegPayloader {
         }
         let info = JpegScan::parse(jpeg)?;
         let ts = self.rtp.timestamp(timestamp);
-        let mut off = 0usize;
+        let scratch = &mut scratch[..self.mtu];
+        // The headers every packet of the frame repeats are written once and
+        // stay in `scratch`: from packet to packet only the marker, the
+        // sequence number and the fragment offset change.
+        self.rtp.write_constants(scratch, ts);
+        let main = &mut scratch[HEADER_LEN..HEADER_LEN + 8];
+        main[0] = 0; // type-specific
+        main[4] = info.type_;
+        main[5] = 255; // Q: tables in-band
+        main[6] = (info.width / 8) as u8;
+        main[7] = (info.height / 8) as u8;
+        let mut repeated = HEADER_LEN + 8;
+        if let Some(ri) = info.restart_interval {
+            let r = &mut scratch[repeated..repeated + 4];
+            [r[0], r[1]] = ri.to_be_bytes();
+            [r[2], r[3]] = [0xFF, 0xFF]; // F=1, L=1, count=0x3FFF
+            repeated += 4;
+        }
+        // the first packet alone carries the tables, where the others have
+        // scan data already
+        let n = usize::from(info.qtable_count);
+        let mut p = repeated;
+        let t = &mut scratch[p..p + 4];
+        t[0] = 0; // MBZ
+        t[1] = 0; // precision: 8-bit tables
+        [t[2], t[3]] = ((64 * n) as u16).to_be_bytes();
+        p += 4;
+        for t in &info.qtables[..n] {
+            scratch[p..p + 64].copy_from_slice(t);
+            p += 64;
+        }
+        let mut left = info.scan;
         let mut count = 0usize;
-        while off < info.scan.len() {
-            let mut p = HEADER_LEN;
-            // main header
-            scratch[p] = 0; // type-specific
-            let o = off as u32;
-            scratch[p + 1] = (o >> 16) as u8;
-            scratch[p + 2] = (o >> 8) as u8;
-            scratch[p + 3] = o as u8;
-            scratch[p + 4] = info.type_;
-            scratch[p + 5] = 255; // Q: tables in-band
-            scratch[p + 6] = (info.width / 8) as u8;
-            scratch[p + 7] = (info.height / 8) as u8;
-            p += 8;
-            if let Some(ri) = info.restart_interval {
-                scratch[p..p + 2].copy_from_slice(&ri.to_be_bytes());
-                scratch[p + 2..p + 4].copy_from_slice(&0xFFFFu16.to_be_bytes()); // F=1, L=1, count=0x3FFF
-                p += 4;
-            }
-            if off == 0 {
-                let n = usize::from(info.qtable_count);
-                scratch[p] = 0; // MBZ
-                scratch[p + 1] = 0; // precision: 8-bit tables
-                scratch[p + 2..p + 4].copy_from_slice(&((64 * n) as u16).to_be_bytes());
-                p += 4;
-                for t in &info.qtables[..n] {
-                    scratch[p..p + 64].copy_from_slice(t);
-                    p += 64;
-                }
-            }
-            let room = self.mtu - p;
-            let take = (info.scan.len() - off).min(room);
-            let last = off + take == info.scan.len();
-            self.rtp.write_header(scratch, last, ts)?;
-            scratch[p..p + take].copy_from_slice(&info.scan[off..off + take]);
-            emit(&scratch[..p + take])?;
+        while !left.is_empty() {
+            let (now, rest) = left.split_at(left.len().min(scratch.len() - p));
+            let off = (info.scan.len() - left.len()) as u32;
+            self.rtp.write_varying(scratch, rest.is_empty());
+            let at = &mut scratch[HEADER_LEN + 1..HEADER_LEN + 4];
+            [_, at[0], at[1], at[2]] = off.to_be_bytes();
+            scratch[p..p + now.len()].copy_from_slice(now);
+            emit(&scratch[..p + now.len()])?;
             count += 1;
-            off += take;
+            left = rest;
+            p = repeated;
         }
         Ok(count)
     }
@@ -840,6 +914,27 @@ mod tests {
     }
 
     #[test]
+    fn scaled_micros_are_the_128_bit_answer() {
+        let wide = |m: u64, r: u64| (u128::from(m) * u128::from(r) / 1_000_000) as u64;
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for n in 0..20_000u32 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let m = x >> (n % 64);
+            for r in [0, 1, 8_000, 90_000, 250_000, u64::from(u32::MAX), x] {
+                assert_eq!(scale_micros(m, r), wide(m, r), "{m} * {r}");
+                // the last product that fits and the first that does not
+                if let Some(edge) = u64::MAX.checked_div(r) {
+                    for m in [edge.wrapping_sub(1), edge, edge.wrapping_add(1)] {
+                        assert_eq!(scale_micros(m, r), wide(m, r), "{m} * {r}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn h264_single_and_fragmented() {
         let mut au = AUD_NAL.to_vec();
         au.extend_from_slice(&[0, 0, 0, 1, 0x67, 1, 2, 3]); // SPS
@@ -879,6 +974,204 @@ mod tests {
             .map(|p| Header::parse(p).unwrap().0.seq)
             .collect();
         assert_eq!(seqs, [0, 1, 2, 3, 4]);
+    }
+
+    /// [`JpegPayloader::packetize`] as it was when every packet wrote every
+    /// header field: the oracle.
+    fn jpeg_packetize_before(
+        rtp: &mut Rtp,
+        mtu: usize,
+        jpeg: &[u8],
+        timestamp: Micros,
+        scratch: &mut [u8],
+        mut emit: impl FnMut(&[u8]) -> Result<()>,
+    ) -> Result<usize> {
+        let info = JpegScan::parse(jpeg)?;
+        let ts = rtp.timestamp(timestamp);
+        let mut off = 0usize;
+        let mut count = 0usize;
+        while off < info.scan.len() {
+            let mut p = HEADER_LEN;
+            scratch[p] = 0;
+            let o = off as u32;
+            scratch[p + 1] = (o >> 16) as u8;
+            scratch[p + 2] = (o >> 8) as u8;
+            scratch[p + 3] = o as u8;
+            scratch[p + 4] = info.type_;
+            scratch[p + 5] = 255;
+            scratch[p + 6] = (info.width / 8) as u8;
+            scratch[p + 7] = (info.height / 8) as u8;
+            p += 8;
+            if let Some(ri) = info.restart_interval {
+                scratch[p..p + 2].copy_from_slice(&ri.to_be_bytes());
+                scratch[p + 2..p + 4].copy_from_slice(&0xFFFFu16.to_be_bytes());
+                p += 4;
+            }
+            if off == 0 {
+                let n = usize::from(info.qtable_count);
+                scratch[p] = 0;
+                scratch[p + 1] = 0;
+                scratch[p + 2..p + 4].copy_from_slice(&((64 * n) as u16).to_be_bytes());
+                p += 4;
+                for t in &info.qtables[..n] {
+                    scratch[p..p + 64].copy_from_slice(t);
+                    p += 64;
+                }
+            }
+            let take = (info.scan.len() - off).min(mtu - p);
+            let last = off + take == info.scan.len();
+            rtp.write_header(scratch, last, ts)?;
+            scratch[p..p + take].copy_from_slice(&info.scan[off..off + take]);
+            emit(&scratch[..p + take])?;
+            count += 1;
+            off += take;
+        }
+        Ok(count)
+    }
+
+    /// Bytes from an LCG, the same on every machine.
+    fn noise(seed: u32, len: usize) -> std::vec::Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (x >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn jpeg_packets_are_the_ones_every_field_was_written_for() {
+        let mut seed = 1u32;
+        for mtu in [157usize, 158, 200, 576, 1200] {
+            for scan_len in [
+                0usize, 1, 2, 24, 25, 132, 133, 1043, 1044, 1045, 5000, 70_000,
+            ] {
+                for (restart, tables) in [(None, 1usize), (None, 2), (Some(8), 2), (Some(0), 1)] {
+                    seed = seed.wrapping_add(0x9E37_79B9);
+                    let q: [[u8; 64]; 2] =
+                        core::array::from_fn(|i| noise(seed ^ i as u32, 64).try_into().unwrap());
+                    let mut jpeg = std::vec![0u8; jpeg_header_len(tables, restart.is_some())];
+                    write_jpeg_headers(&mut jpeg, 320, 240, 1, restart, &q[..tables]).unwrap();
+                    jpeg.extend(noise(seed, scan_len));
+                    jpeg.extend([0xFF, 0xD9]);
+                    let at = Micros(u64::from(seed) * 977);
+                    // an emit that fails part way leaves both in the same place
+                    for fail_at in [usize::MAX, 1] {
+                        let run = |new: bool| {
+                            let mut p = JpegPayloader::new(seed, 65_534, mtu).unwrap();
+                            let mut scratch = std::vec![0xA5u8; mtu + 9];
+                            let mut out = std::vec::Vec::new();
+                            let emit = |b: &[u8]| {
+                                out.push(b.to_vec());
+                                if out.len() > fail_at {
+                                    return Err(Error::Hardware);
+                                }
+                                Ok(())
+                            };
+                            let r = if new {
+                                p.packetize(&jpeg, at, &mut scratch, emit)
+                            } else {
+                                jpeg_packetize_before(
+                                    &mut p.rtp,
+                                    mtu,
+                                    &jpeg,
+                                    at,
+                                    &mut scratch,
+                                    emit,
+                                )
+                            };
+                            (r, out, p.rtp.seq())
+                        };
+                        assert_eq!(run(true), run(false), "mtu {mtu} scan {scan_len}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`H264Payloader::packetize`] as it was, two walks of the access unit
+    /// and every header field for every packet: the oracle.
+    fn h264_packetize_before(
+        rtp: &mut Rtp,
+        mtu: usize,
+        access_unit: &[u8],
+        timestamp: Micros,
+        out: &mut std::vec::Vec<std::vec::Vec<u8>>,
+    ) -> Result<usize> {
+        let ts = rtp.timestamp(timestamp);
+        let nals: usize = nal_units(access_unit).count();
+        if nals == 0 {
+            return Err(Error::InvalidFormat);
+        }
+        let before = out.len();
+        for (i, nal) in nal_units(access_unit).enumerate() {
+            let last_nal = i + 1 == nals;
+            let mut head = [0u8; HEADER_LEN];
+            if nal.len() <= mtu - HEADER_LEN {
+                rtp.write_header(&mut head, last_nal, ts)?;
+                out.push([&head[..], nal].concat());
+                continue;
+            }
+            let body = &nal[1..];
+            let mut off = 0usize;
+            while off < body.len() {
+                let take = (body.len() - off).min(mtu - HEADER_LEN - 2);
+                let end = off + take == body.len();
+                rtp.write_header(&mut head, last_nal && end, ts)?;
+                let fu = [
+                    (nal[0] & 0xE0) | FU_A,
+                    (nal[0] & 0x1F) | if off == 0 { 0x80 } else { 0 } | if end { 0x40 } else { 0 },
+                ];
+                out.push([&head[..], &fu, &body[off..off + take]].concat());
+                off += take;
+            }
+        }
+        Ok(out.len() - before)
+    }
+
+    #[test]
+    fn h264_packets_are_the_ones_two_walks_made() {
+        let mut seed = 7u32;
+        for mtu in [15usize, 16, 40, 300, 1200] {
+            for round in 0..60u32 {
+                seed = seed.wrapping_add(0x9E37_79B9);
+                // NAL units of awkward lengths, some empty, trailing zeros,
+                // bytes before the first start code, or no start code at all
+                let r = noise(seed, 16);
+                let mut au = noise(seed ^ 1, usize::from(r[0] % 3));
+                for k in 0..usize::from(r[1] % 6) {
+                    au.extend(&[0u8, 0, 0, 1][usize::from(r[2 + k] & 1)..]);
+                    let len = match r[7 + k] % 5 {
+                        0 => 0,
+                        1 => mtu - HEADER_LEN + usize::from(r[k] % 3) - 1,
+                        2 => mtu - HEADER_LEN - 1,
+                        3 => 3 * mtu,
+                        _ => usize::from(r[k]),
+                    };
+                    let mut nal = noise(seed ^ (k as u32 + 9), len);
+                    if round % 3 == 0 {
+                        nal.iter_mut().for_each(|b| *b &= 0x83);
+                    }
+                    au.extend(nal);
+                }
+                let at = Micros(u64::from(seed) << 9);
+                let mut old = Rtp::new(seed, 96, 90_000, 65_530);
+                let mut want = std::vec::Vec::new();
+                let want_n = h264_packetize_before(&mut old, mtu, &au, at, &mut want);
+                let new = Rtp::new(seed, 96, 90_000, 65_530);
+                let mut p = H264Payloader::new(new, mtu).unwrap();
+                let mut got = std::vec::Vec::new();
+                let mut scratch = std::vec![0xA5u8; mtu];
+                let got_n = p.packetize(&au, at, &mut scratch, |b| {
+                    got.push(b.to_vec());
+                    Ok(())
+                });
+                assert_eq!(got_n, want_n);
+                assert!(got == want, "mtu {mtu} seed {seed}");
+                assert_eq!(p.rtp.seq(), old.seq());
+            }
+        }
     }
 
     #[test]
@@ -1004,6 +1297,78 @@ mod tests {
             let n: usize = t.codelens.iter().map(|&c| usize::from(c)).sum();
             assert_eq!(n, t.symbols.len());
         }
+    }
+
+    #[test]
+    fn eight_bytes_a_step_is_the_same_equality() {
+        let a: std::vec::Vec<u8> = (0..180u32).map(|i| ((i * 83) >> 1) as u8).collect();
+        for n in 0..a.len() {
+            assert!(same_bytes(&a[..n], &a[..n]));
+            assert!(!same_bytes(&a[..n], &a[..n + 1]));
+            for at in 0..n {
+                let mut b = a[..n].to_vec();
+                b[at] ^= 1 << (at % 8);
+                assert!(!same_bytes(&a[..n], &b), "byte {at} of {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_differs_in_one_byte_is_refused_as_before() {
+        // every byte of the four DHT segments changed in turn, against the
+        // answers of the comparison written out as it was
+        let mut jpeg = [0u8; HEADER_RESERVE];
+        let n = write_jpeg_headers(&mut jpeg, 64, 32, 1, None, &[[9; 64]]).unwrap();
+        jpeg[n..n + 5].copy_from_slice(&[1, 2, 3, 0xFF, 0xD9]);
+        let jpeg = &jpeg[..n + 5];
+        assert!(JpegScan::parse(jpeg).is_ok());
+        let mut at = 2 + 4 + 65 + 19; // SOI, DQT, SOF0
+        for t in &huffman::ALL {
+            let len = t.symbols.len() + 17;
+            for k in 0..len {
+                for flip in [1u8, 0x10, 0xFF] {
+                    let mut bad = jpeg.to_vec();
+                    bad[at + 4 + k] ^= flip;
+                    let s = &bad[at + 4..at + 4 + len];
+                    let expected = match huffman::table_for(s[0]) {
+                        None => Error::Unsupported,
+                        Some(e) => {
+                            let nsym: usize = s[1..17].iter().map(|&c| usize::from(c)).sum();
+                            match s.get(17..17 + nsym) {
+                                None => Error::InvalidFormat,
+                                Some(sym) if &s[1..17] != e.codelens || sym != e.symbols => {
+                                    Error::Unsupported
+                                }
+                                Some(_) => unreachable!("one byte differs"),
+                            }
+                        }
+                    };
+                    assert_eq!(JpegScan::parse(&bad), Err(expected), "byte {k}");
+                }
+            }
+            at += 4 + len;
+        }
+    }
+
+    #[test]
+    fn a_jpeg_without_its_first_quantization_table_is_refused() {
+        let mut jpeg = [0u8; HEADER_RESERVE];
+        let n = write_jpeg_headers(&mut jpeg, 64, 32, 1, None, &[[9; 64]]).unwrap();
+        jpeg[n..n + 5].copy_from_slice(&[1, 2, 3, 0xFF, 0xD9]);
+        let jpeg = &mut jpeg[..n + 5];
+        let mut p = JpegPayloader::new(7, 100, 400).unwrap();
+        let mut scratch = [0u8; 400];
+        assert_eq!(
+            p.packetize(jpeg, Micros(0), &mut scratch, |_| Ok(())),
+            Ok(1)
+        );
+        // the one table under identifier 1: nothing for the luminance to use
+        jpeg[6] = 1;
+        assert_eq!(
+            p.packetize(jpeg, Micros(0), &mut scratch, |_| Ok(())),
+            Err(Error::InvalidFormat)
+        );
+        assert_eq!(JpegScan::parse(jpeg), Err(Error::InvalidFormat));
     }
 
     #[test]

@@ -41,6 +41,8 @@ pub const PSI_INTERVAL_PACKETS: u32 = 64;
 /// PCR lags PTS by this many 90 kHz ticks (300 ms), so decoders always see
 /// a PTS in the future.
 const PCR_DELAY_TICKS: u64 = 27_000;
+/// The same delay on the device's clock.
+const PCR_DELAY_US: u64 = 300_000;
 
 const SYNC: u8 = 0x47;
 
@@ -144,57 +146,56 @@ impl<S: PacketSink> Mux<S> {
             self.started = true;
         }
         let pts = pts_90k(packet.timestamp);
-        let pcr = pts.saturating_sub(PCR_DELAY_TICKS);
+        // before the clock starts there is nothing to show; where the 33 bits
+        // wrap, the clock wraps 300 ms behind its time stamp
+        let pcr = if packet.timestamp.0 < PCR_DELAY_US {
+            0
+        } else {
+            pts.wrapping_sub(PCR_DELAY_TICKS) & 0x1_FFFF_FFFF
+        };
         let pes_header = pes_header(pts);
         let aud: &[u8] = if starts_with_aud(packet.data) {
             &[]
         } else {
             &AUD_NAL
         };
-        let mut reader = Chunks::new([&pes_header, aud, packet.data]);
-        let mut buf = [0u8; PACKET_LEN];
-        let mut first = true;
-        while reader.remaining() > 0 {
-            let remaining = reader.remaining();
-            let (pusi, af_len_field) = if first {
-                // adaptation field with PCR (7 bytes) plus stuffing if the AU is short
-                let l = (183 - remaining.min(176)).max(7);
-                (true, Some(l))
-            } else if remaining >= 184 {
-                (false, None)
-            } else {
-                (false, Some(183 - remaining))
-            };
-            self.write_header(&mut buf, Pid::Video, pusi, af_len_field.is_some());
-            let mut p = 4;
-            if let Some(l) = af_len_field {
-                buf[p] = l as u8;
-                p += 1;
-                if l >= 1 {
-                    let mut flags = 0u8;
-                    if first {
-                        flags |= 0x10; // PCR
-                        if key {
-                            flags |= 0x40; // random access indicator
-                        }
-                    }
-                    buf[p] = flags;
-                    p += 1;
-                    if first {
-                        write_pcr(&mut buf[p..p + 6], pcr);
-                        p += 6;
-                    }
-                    let used = if first { 7 } else { 1 };
-                    for b in &mut buf[p..p + (l - used)] {
-                        *b = 0xFF;
-                    }
-                    p += l - used;
-                }
-            }
-            let take = PACKET_LEN - p;
-            reader.read(&mut buf[p..p + take]);
+        // The first packet: an adaptation field with the PCR (7 bytes, more
+        // when the access unit is short), the PES header, the delimiter and
+        // as much of the access unit as is left room for.
+        let lead = pes_header.len() + aud.len();
+        let room = (lead + packet.data.len()).min(PACKET_LEN - 12);
+        let mut buf = [0xFFu8; PACKET_LEN];
+        self.write_header(&mut buf, Pid::Video, true, true);
+        buf[4] = (PACKET_LEN - 5 - room) as u8;
+        buf[5] = 0x10 | if key { 0x40 } else { 0 }; // PCR, random access
+        write_pcr(&mut buf[6..12], pcr);
+        let payload = &mut buf[PACKET_LEN - room..];
+        let (pes, payload) = payload.split_at_mut(pes_header.len());
+        pes.copy_from_slice(&pes_header);
+        let (delimiter, payload) = payload.split_at_mut(aud.len());
+        delimiter.copy_from_slice(aud);
+        let (now, rest) = packet.data.split_at(payload.len());
+        payload.copy_from_slice(now);
+        self.emit(&buf)?;
+        // Then packets full of access unit: a header and 184 bytes of it.
+        let mut full = rest.chunks_exact(PACKET_LEN - 4);
+        for now in &mut full {
+            self.write_header(&mut buf, Pid::Video, false, false);
+            buf[4..].copy_from_slice(now);
             self.emit(&buf)?;
-            first = false;
+        }
+        // And what is left, at the end of a packet behind stuffing.
+        let now = full.remainder();
+        if !now.is_empty() {
+            self.write_header(&mut buf, Pid::Video, false, true);
+            let (stuffing, payload) = buf[4..].split_at_mut(PACKET_LEN - 4 - now.len());
+            stuffing.fill(0xFF);
+            stuffing[0] = (stuffing.len() - 1) as u8;
+            if let Some(flags) = stuffing.get_mut(1) {
+                *flags = 0;
+            }
+            payload.copy_from_slice(now);
+            self.emit(&buf)?;
         }
         Ok(())
     }
@@ -315,49 +316,6 @@ fn write_pcr(out: &mut [u8], base: u64) {
     out[3] = (base >> 1) as u8;
     out[4] = (((base & 1) as u8) << 7) | 0x7E; // reserved bits, extension high bit 0
     out[5] = 0x00; // extension low byte
-}
-
-/// Reads sequentially across up to three slices without copying them together.
-struct Chunks<'a> {
-    parts: [&'a [u8]; 3],
-    idx: usize,
-    off: usize,
-}
-
-impl<'a> Chunks<'a> {
-    fn new(parts: [&'a [u8]; 3]) -> Self {
-        Chunks {
-            parts,
-            idx: 0,
-            off: 0,
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        let mut n = self.parts[self.idx..]
-            .iter()
-            .map(|p| p.len())
-            .sum::<usize>();
-        n -= self.off;
-        n
-    }
-
-    fn read(&mut self, out: &mut [u8]) {
-        let mut written = 0;
-        while written < out.len() && self.idx < self.parts.len() {
-            let part = self.parts[self.idx];
-            let avail = part.len() - self.off;
-            if avail == 0 {
-                self.idx += 1;
-                self.off = 0;
-                continue;
-            }
-            let take = avail.min(out.len() - written);
-            out[written..written + take].copy_from_slice(&part[self.off..self.off + take]);
-            written += take;
-            self.off += take;
-        }
-    }
 }
 
 /// A test- and host-side demuxer: enough of a TS reader to check the mux.
@@ -504,6 +462,164 @@ mod tests {
             | u64::from(b[4] >> 1);
         assert_eq!(pts, 90_000);
         assert_eq!(b[0] & 0xF1, 0x21, "marker bits");
+    }
+
+    /// Reads sequentially across up to three slices without copying them together.
+    struct Chunks<'a> {
+        parts: [&'a [u8]; 3],
+        idx: usize,
+        off: usize,
+    }
+
+    impl<'a> Chunks<'a> {
+        fn new(parts: [&'a [u8]; 3]) -> Self {
+            Chunks {
+                parts,
+                idx: 0,
+                off: 0,
+            }
+        }
+
+        fn remaining(&self) -> usize {
+            let mut n = self.parts[self.idx..]
+                .iter()
+                .map(|p| p.len())
+                .sum::<usize>();
+            n -= self.off;
+            n
+        }
+
+        fn read(&mut self, out: &mut [u8]) {
+            let mut written = 0;
+            while written < out.len() && self.idx < self.parts.len() {
+                let part = self.parts[self.idx];
+                let avail = part.len() - self.off;
+                if avail == 0 {
+                    self.idx += 1;
+                    self.off = 0;
+                    continue;
+                }
+                let take = avail.min(out.len() - written);
+                out[written..written + take].copy_from_slice(&part[self.off..self.off + take]);
+                written += take;
+                self.off += take;
+            }
+        }
+    }
+
+    /// [`Mux::push`] as it was, one loop with every case in it over the three
+    /// pieces: the oracle.
+    fn push_before<S: PacketSink>(mux: &mut Mux<S>, packet: &MediaPacket<'_>) -> Result<()> {
+        let key = packet.key || contains_idr(packet.data);
+        if !mux.started || key || mux.since_psi >= PSI_INTERVAL_PACKETS {
+            mux.write_psi()?;
+            mux.started = true;
+        }
+        let pts = pts_90k(packet.timestamp);
+        let pcr = pts.saturating_sub(PCR_DELAY_TICKS);
+        let pes_header = pes_header(pts);
+        let aud: &[u8] = if starts_with_aud(packet.data) {
+            &[]
+        } else {
+            &AUD_NAL
+        };
+        let mut reader = Chunks::new([&pes_header, aud, packet.data]);
+        let mut buf = [0u8; PACKET_LEN];
+        let mut first = true;
+        while reader.remaining() > 0 {
+            let remaining = reader.remaining();
+            let (pusi, af_len_field) = if first {
+                // adaptation field with PCR (7 bytes) plus stuffing if the AU is short
+                let l = (183 - remaining.min(176)).max(7);
+                (true, Some(l))
+            } else if remaining >= 184 {
+                (false, None)
+            } else {
+                (false, Some(183 - remaining))
+            };
+            mux.write_header(&mut buf, Pid::Video, pusi, af_len_field.is_some());
+            let mut p = 4;
+            if let Some(l) = af_len_field {
+                buf[p] = l as u8;
+                p += 1;
+                if l >= 1 {
+                    let mut flags = 0u8;
+                    if first {
+                        flags |= 0x10; // PCR
+                        if key {
+                            flags |= 0x40; // random access indicator
+                        }
+                    }
+                    buf[p] = flags;
+                    p += 1;
+                    if first {
+                        write_pcr(&mut buf[p..p + 6], pcr);
+                        p += 6;
+                    }
+                    let used = if first { 7 } else { 1 };
+                    for b in &mut buf[p..p + (l - used)] {
+                        *b = 0xFF;
+                    }
+                    p += l - used;
+                }
+            }
+            let take = PACKET_LEN - p;
+            reader.read(&mut buf[p..p + take]);
+            mux.emit(&buf)?;
+            first = false;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_length_of_access_unit_is_cut_as_before() {
+        let mut ours: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut before: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut a = Mux::new(&mut ours);
+        let mut b = Mux::new(&mut before);
+        // every length around one, two and three packets, with a delimiter
+        // of its own and without, a key frame and not
+        for n in (1..800usize).chain([184 * 70, 184 * 70 + 1, 40_000]) {
+            let mut au = [0u8, 0, 0, 1, if n % 3 == 0 { 0x09 } else { 0x41 }].to_vec();
+            au.extend((0..n).map(|i| ((i * 37) >> 2) as u8 | 2));
+            au.truncate(n);
+            let at = Micros(n as u64 * 40_009);
+            let packet = MediaPacket::new(Codec::H264, n % 7 == 0, at, &au);
+            a.push(&packet).unwrap();
+            push_before(&mut b, &packet).unwrap();
+            assert_eq!((a.cc, a.packets), (b.cc, b.packets), "length {n}");
+            assert_eq!((a.since_psi, a.psi_written), (b.since_psi, b.psi_written));
+        }
+        let (_, _) = (a.into_sink(), b.into_sink());
+        assert!(ours == before);
+    }
+
+    #[test]
+    fn the_clock_runs_on_where_the_time_stamp_wraps() {
+        // 33 bits of 90 kHz wrap after 26.5 hours; the clock follows its time
+        // stamp 300 ms behind, before the wrap and across it
+        const WRAP: u64 = 1 << 33;
+        let at = |ticks: u64| Micros(ticks * 100 / 9);
+        let mut ts: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        let mut mux = Mux::new(&mut ts);
+        let au = [0u8, 0, 0, 1, 0x41, 7, 7];
+        let start = WRAP - 9_000;
+        for n in 0..12u64 {
+            let packet = MediaPacket::new(Codec::H264, false, at(start + n * 4_500), &au);
+            mux.push(&packet).unwrap();
+        }
+        let _ = mux.into_sink();
+        let r = demux::parse(&ts).unwrap();
+        assert_eq!(r.pcr.len(), 12);
+        for (n, (pcr, pts)) in r.pcr.iter().zip(&r.pts).enumerate() {
+            assert_eq!((pts + WRAP - pcr) % WRAP, PCR_DELAY_TICKS, "unit {n}");
+        }
+        // a stream's first 300 ms have no earlier clock to show
+        let mut ts: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+        Mux::new(&mut ts)
+            .push(&MediaPacket::new(Codec::H264, false, at(9_000), &au))
+            .unwrap();
+        assert_eq!(demux::parse(&ts).unwrap().pcr, [0]);
     }
 
     #[test]

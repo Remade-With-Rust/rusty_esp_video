@@ -20,7 +20,7 @@ harness = false # no cargo test harness on the chip
 
 [dependencies]
 # The chip is selected HERE (not in a library).
-esp-hal = { version = "=1.2.0", features = ["esp32s3", "unstable", "rt"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3", "unstable", "rt"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable"] }
 esp-rtos = { version = "=0.4.0", features = ["esp32s3", "esp-radio", "embassy"] }
 esp-alloc = { version = "=0.11.0", features = ["esp32s3"] }
@@ -56,10 +56,10 @@ rusty_esp_video-core = { path = "../../crates/rusty_esp_video-core", default-fea
 # A dependency closure has to be consistently published or consistently git.
 # Releasing rusty_esp_image with `driver`/`DvpCamera` unblocks it. The
 # `firmware (xiao-s3-sense-hal-page)` job was red before this was touched.
-rusty_esp_image-core = { version = "0.1.2", default-features = false, features = ["alloc"] }
-rusty_esp_image-esp = { version = "0.1.2", default-features = false, features = ["esp-hal"] }
-rusty_esp_signal-core = { version = "0.3", default-features = false, features = ["alloc"] }
-rusty_esp_signal-esp = { version = "0.3", default-features = false, features = ["embassy-net", "access-point"] }
+rusty_esp_image-core = { version = "0.1.4", default-features = false, features = ["alloc"] }
+rusty_esp_image-esp = { version = "0.1.4", default-features = false, features = ["esp-hal"] }
+rusty_esp_signal-core = { version = "0.3.2", default-features = false, features = ["alloc"] }
+rusty_esp_signal-esp = { version = "0.3.2", default-features = false, features = ["embassy-net", "access-point"] }
 
 [profile.release]
 opt-level = "s"

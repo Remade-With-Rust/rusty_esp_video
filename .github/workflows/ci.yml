@@ -115,6 +115,8 @@ jobs:
         shell: bash
         run: git config --global url."https://x-access-token:${JANUS_GIT_TOKEN}@github.com/".insteadOf "https://github.com/"
       - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         with:
           default: true
           buildtargets: esp32s3
@@ -130,3 +132,19 @@ jobs:
           # purpose; these are the census's placeholders, not a network.
           JANUS_WIFI_SSID: census
           JANUS_WIFI_PASS: census-pass
+
+  # The ESP32-S3's vector unit (`pie-s3`): the kernels exist only on Xtensa,
+  # so no other job sees a call to one that is not there.
+  pie-s3:
+    name: vector kernels (ESP32-S3)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: esp-rs/xtensa-toolchain@v1.5
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          default: true
+          buildtargets: esp32s3
+          ldproxy: false
+      - run: cargo +esp check -p rusty_esp_video-core --no-default-features --features alloc,pie-s3 --target xtensa-esp32s3-none-elf -Z build-std=core,alloc

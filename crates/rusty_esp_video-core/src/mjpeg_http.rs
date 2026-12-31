@@ -7,12 +7,15 @@
 
 use rusty_esp_core::error::{Error, Result};
 
-use crate::fmt_u64;
+use crate::fmt_u64_bytes;
 use crate::packet::{Codec, MediaPacket};
 use crate::sink::PacketSink;
 
 /// The boundary string used unless the caller picks another.
 pub const DEFAULT_BOUNDARY: &str = "janus-frame";
+
+/// What ends a part, behind the picture.
+pub const PART_END: &[u8] = b"\r\n";
 
 /// A multipart JPEG stream writer.
 #[derive(Debug)]
@@ -52,15 +55,15 @@ impl<S: PacketSink> Multipart<S> {
     /// the sink is a raw TCP connection; skip it when an HTTP server owns the
     /// head.
     pub fn write_response_head(&mut self) -> Result<()> {
-        self.sink.write(b"HTTP/1.1 200 OK\r\n")?;
-        self.sink
-            .write(b"Content-Type: multipart/x-mixed-replace; boundary=")?;
-        self.sink.write(self.boundary.as_bytes())?;
-        self.sink
-            .write(b"\r\nCache-Control: no-cache, no-store\r\n")?;
-        self.sink.write(b"Pragma: no-cache\r\n")?;
-        self.sink.write(b"Connection: close\r\n")?;
-        self.sink.write(b"Access-Control-Allow-Origin: *\r\n\r\n")
+        self.sink.write_pieces(&[
+            b"HTTP/1.1 200 OK\r\n",
+            b"Content-Type: multipart/x-mixed-replace; boundary=",
+            self.boundary.as_bytes(),
+            b"\r\nCache-Control: no-cache, no-store\r\n",
+            b"Pragma: no-cache\r\n",
+            b"Connection: close\r\n",
+            b"Access-Control-Allow-Origin: *\r\n\r\n",
+        ])
     }
 
     /// The value for a `Content-Type` header when an HTTP server owns the head.
@@ -72,24 +75,46 @@ impl<S: PacketSink> Multipart<S> {
         }
     }
 
+    /// Write what goes before the picture in one JPEG part, and count the
+    /// part. For a caller that hands the picture to its transport from where
+    /// it lies: `packet.data` goes next and [`PART_END`] after it, and the
+    /// three are the bytes [`Self::push`] writes. Non-JPEG packets are
+    /// refused.
+    pub fn push_head(&mut self, packet: &MediaPacket<'_>) -> Result<()> {
+        if packet.codec != Codec::Jpeg || packet.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let (mut len, mut at) = ([0u8; 20], [0u8; 20]);
+        self.sink.write_pieces(&[
+            b"--",
+            self.boundary.as_bytes(),
+            b"\r\nContent-Type: image/jpeg\r\nContent-Length: ",
+            fmt_u64_bytes(packet.len() as u64, &mut len),
+            b"\r\nX-Timestamp: ",
+            fmt_u64_bytes(packet.timestamp.0, &mut at),
+            b"\r\n\r\n",
+        ])?;
+        self.frames += 1;
+        Ok(())
+    }
+
     /// Write one JPEG part. Non-JPEG packets are refused.
     pub fn push(&mut self, packet: &MediaPacket<'_>) -> Result<()> {
         if packet.codec != Codec::Jpeg || packet.is_empty() {
             return Err(Error::Unsupported);
         }
-        let mut num = [0u8; 20];
-        self.sink.write(b"--")?;
-        self.sink.write(self.boundary.as_bytes())?;
-        self.sink
-            .write(b"\r\nContent-Type: image/jpeg\r\nContent-Length: ")?;
-        self.sink
-            .write(fmt_u64(packet.len() as u64, &mut num).as_bytes())?;
-        self.sink.write(b"\r\nX-Timestamp: ")?;
-        self.sink
-            .write(fmt_u64(packet.timestamp.0, &mut num).as_bytes())?;
-        self.sink.write(b"\r\n\r\n")?;
-        self.sink.write(packet.data)?;
-        self.sink.write(b"\r\n")?;
+        let (mut len, mut at) = ([0u8; 20], [0u8; 20]);
+        self.sink.write_pieces(&[
+            b"--",
+            self.boundary.as_bytes(),
+            b"\r\nContent-Type: image/jpeg\r\nContent-Length: ",
+            fmt_u64_bytes(packet.len() as u64, &mut len),
+            b"\r\nX-Timestamp: ",
+            fmt_u64_bytes(packet.timestamp.0, &mut at),
+            b"\r\n\r\n",
+            packet.data,
+            PART_END,
+        ])?;
         self.frames += 1;
         Ok(())
     }
@@ -137,7 +162,17 @@ impl<'a> Gate<'a> {
     /// with `?t=` never scans its headers for a cookie (round 2).
     #[must_use]
     pub fn admits_with<'c>(&self, target: &str, cookie: impl FnOnce() -> Option<&'c str>) -> bool {
-        let presented = query_param(target, TOKEN_PARAM)
+        self.admits_query(split_target(target).1, cookie)
+    }
+
+    /// [`Gate::admits_with`] for a caller that has cut the target already.
+    pub(crate) fn admits_query<'c>(
+        &self,
+        query: Option<&str>,
+        cookie: impl FnOnce() -> Option<&'c str>,
+    ) -> bool {
+        let presented = query
+            .and_then(|q| query_value(q, TOKEN_PARAM))
             .or_else(|| cookie().and_then(|c| cookie_value(c, TOKEN_PARAM)));
         presented.is_some_and(|p| eq_constant_time(p.as_bytes(), self.token.as_bytes()))
     }
@@ -147,20 +182,34 @@ impl<'a> Gate<'a> {
 /// present. No percent-decoding: a base58 token needs none.
 #[must_use]
 pub fn query_param<'t>(target: &'t str, name: &str) -> Option<&'t str> {
+    query_value(split_target(target).1?, name)
+}
+
+/// A request target cut at its first `?`: the path, and the query behind the
+/// mark if there is one.
+pub(crate) fn split_target(target: &str) -> (&str, Option<&str>) {
+    match target.as_bytes().iter().position(|&c| c == b'?') {
+        Some(at) => (&target[..at], Some(&target[at + 1..])),
+        None => (target, None),
+    }
+}
+
+/// The value of `name` in a query string.
+fn query_value<'t>(query: &'t str, name: &str) -> Option<&'t str> {
     // Byte positions of the ASCII separators, not the `str` pattern
     // iterators: the same slices (an ASCII byte is always a char boundary)
     // without a searcher per piece (round 3; `query_param_split` is the
     // oracle the tests hold it to).
-    let b = target.as_bytes();
-    let mut at = b.iter().position(|&c| c == b'?')? + 1;
+    let b = query.as_bytes();
+    let mut at = 0;
     loop {
         let end = b[at..]
             .iter()
             .position(|&c| c == b'&')
             .map_or(b.len(), |i| at + i);
         if let Some(eq) = b[at..end].iter().position(|&c| c == b'=') {
-            if &target[at..at + eq] == name {
-                return Some(&target[at + eq + 1..end]);
+            if &query[at..at + eq] == name {
+                return Some(&query[at + eq + 1..end]);
             }
         }
         if end == b.len() {
@@ -228,6 +277,11 @@ mod tests {
                                 query_param_split(&target, name),
                                 "{target:?} {name:?}"
                             );
+                            let mut cut = target.splitn(2, '?');
+                            assert_eq!(
+                                super::split_target(&target),
+                                (cut.next().unwrap(), cut.next())
+                            );
                             n += 1;
                         }
                     }
@@ -237,6 +291,37 @@ mod tests {
         assert!(n > 50_000);
     }
     use super::*;
+
+    #[test]
+    fn a_part_sent_from_where_the_picture_lies_is_the_same_part() {
+        let picture: std::vec::Vec<u8> = (0..3000u32).map(|i| (i * 7) as u8).collect();
+        for boundary in [DEFAULT_BOUNDARY, "b", ""] {
+            let mut whole = Multipart::with_boundary(std::vec::Vec::new(), boundary);
+            let mut split = Multipart::with_boundary(std::vec::Vec::new(), boundary);
+            for (len, at) in [(1usize, 0u64), (9, 7), (1000, u64::MAX), (3000, 1 << 32)] {
+                let packet = MediaPacket::new(
+                    Codec::Jpeg,
+                    true,
+                    rusty_esp_core::time::Micros(at),
+                    &picture[..len],
+                );
+                whole.push(&packet).unwrap();
+                split.push_head(&packet).unwrap();
+                split.sink.extend_from_slice(packet.data);
+                split.sink.extend_from_slice(PART_END);
+                assert_eq!(whole.sink, split.sink);
+                assert_eq!(whole.frames(), split.frames());
+            }
+            // refused alike, and nothing written
+            let n = split.sink.len();
+            for (codec, data) in [(Codec::H264, &picture[..4]), (Codec::Jpeg, &[][..])] {
+                let packet = MediaPacket::new(codec, true, rusty_esp_core::time::Micros(1), data);
+                assert_eq!(split.push_head(&packet), Err(Error::Unsupported));
+                assert_eq!(whole.push(&packet), Err(Error::Unsupported));
+            }
+            assert_eq!((split.sink.len(), split.frames()), (n, 4));
+        }
+    }
 
     #[test]
     fn the_gate_takes_the_token_from_the_query_or_the_cookie_and_nowhere_else() {

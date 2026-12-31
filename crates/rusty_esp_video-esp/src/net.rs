@@ -32,7 +32,45 @@ impl PacketSink for TcpSink {
     fn write(&mut self, bytes: &[u8]) -> Result<()> {
         self.0.write_all(bytes).map_err(|_| Error::Hardware)
     }
+
+    /// Short pieces are gathered and go to the socket together; a long one
+    /// (a picture) goes straight from where it is. The connection has
+    /// `TCP_NODELAY` set, so every write is a segment on the air as well as
+    /// a call: a frame's headers were seven of each. (`write_vectored` would
+    /// not do: on ESP-IDF, `std` writes the first slice of one alone.)
+    fn write_pieces(&mut self, pieces: &[&[u8]]) -> Result<()> {
+        gather(pieces, |bytes| self.write(bytes))
+    }
 }
+
+/// `pieces` in order through as few calls of `write` as a [`GATHER_BYTES`]
+/// buffer allows.
+fn gather(pieces: &[&[u8]], mut write: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    let mut gathered = [0u8; GATHER_BYTES];
+    let mut n = 0;
+    for piece in pieces {
+        if piece.len() > gathered.len() - n {
+            if n > 0 {
+                write(&gathered[..n])?;
+                n = 0;
+            }
+            if piece.len() > gathered.len() {
+                write(piece)?;
+                continue;
+            }
+        }
+        gathered[n..n + piece.len()].copy_from_slice(piece);
+        n += piece.len();
+    }
+    if n > 0 {
+        write(&gathered[..n])?;
+    }
+    Ok(())
+}
+
+/// What [`TcpSink`] gathers before a write: every response but a picture,
+/// the page included.
+const GATHER_BYTES: usize = 768;
 
 /// Counters the server keeps across connections.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -320,4 +358,62 @@ fn read_request(stream: &mut TcpStream, gate: Option<&Gate<'_>>) -> Option<Reque
         len += n;
     }
     http::parse_request(&head[..len], gate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gathered_pieces_are_the_same_bytes_in_fewer_writes() {
+        let big: Vec<u8> = (0..5000u32).map(|i| (i * 7) as u8).collect();
+        let g = GATHER_BYTES;
+        for sizes in [
+            &[][..],
+            &[0],
+            &[1],
+            &[2, 11, 44, 4, 15, 11, 4, 4610, 2],
+            &[g],
+            &[g, 1],
+            &[1, g],
+            &[1, g - 1, 1],
+            &[g + 1],
+            &[1, g + 1, 1],
+            &[0, g + 1, 0],
+            &[300, 300, 300, 300],
+            &[g - 1, 2, 5000, 5000, 0, 3],
+        ] {
+            let pieces: Vec<&[u8]> = sizes.iter().map(|&n| &big[..n]).collect();
+            let mut writes = Vec::new();
+            gather(&pieces, |b| {
+                writes.push(b.to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(writes.concat(), pieces.concat(), "{sizes:?}");
+            assert!(writes.iter().all(|w| !w.is_empty()), "{sizes:?}");
+            assert!(writes.len() <= pieces.len(), "{sizes:?}");
+            // the write that fails is the last one tried
+            for fail_at in 0..writes.len() {
+                let mut tried = 0;
+                let r = gather(&pieces, |_| {
+                    tried += 1;
+                    if tried > fail_at {
+                        return Err(Error::Hardware);
+                    }
+                    Ok(())
+                });
+                assert_eq!((r, tried), (Err(Error::Hardware), fail_at + 1));
+            }
+        }
+        // a frame: its headers, the picture, the line that ends it
+        let mut n = 0;
+        let frame = [&b"--"[..], b"janus-frame", b"headers", &big, b"\r\n"];
+        gather(&frame, |_| {
+            n += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(n, 3);
+    }
 }

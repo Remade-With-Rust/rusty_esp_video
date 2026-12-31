@@ -20,7 +20,7 @@ harness = false # no cargo test harness on the chip
 
 [dependencies]
 # The chip is selected HERE (not in a library).
-esp-hal = { version = "=1.2.0", features = ["esp32s3", "unstable", "rt"] }
+esp-hal = { version = "1.2.3", features = ["esp32s3", "unstable", "rt"] }
 esp-radio = { version = "=1.0.0-beta.1", features = ["esp32s3", "wifi", "unstable"] }
 esp-rtos = { version = "=0.4.0", features = ["esp32s3", "esp-radio", "embassy"] }
 esp-alloc = { version = "=0.11.0", features = ["esp32s3"] }
